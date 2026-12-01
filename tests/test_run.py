@@ -167,7 +167,7 @@ def test_load_workday_boards_appends_new_discoveries_to_registry_end(
     monkeypatch.setattr(
         workday_run,
         "fetch_simplify",
-        lambda _scope: SimpleNamespace(boards=[discovered]),
+        lambda _scope: SimpleNamespace(boards=[discovered], listings=[]),
     )
     monkeypatch.setattr(
         workday_run,
@@ -175,8 +175,11 @@ def test_load_workday_boards_appends_new_discoveries_to_registry_end(
         lambda _scope: SimpleNamespace(boards=[]),
     )
 
-    boards, stats = workday_run.load_workday_boards(boards_file, scope=Scope(), discover=True)
+    boards, listings, stats = workday_run.load_workday_boards(
+        boards_file, scope=Scope(), discover=True
+    )
     assert len(boards) == 2
+    assert listings == []
     assert stats["appended_to_registry"] == 1
 
     saved = json.loads(boards_file.read_text(encoding="utf-8"))
@@ -186,3 +189,56 @@ def test_load_workday_boards_appends_new_discoveries_to_registry_end(
         "token": "newco.wd5.myworkdayjobs.com/newco/Careers",
         "company": "NewCo",
     }
+
+
+def test_fill_simplify_workday_gaps_fetches_missed_workday_jd() -> None:
+    from workday_collector.run import fill_simplify_workday_gaps
+    from workday_collector.simplify import SimplifyListing
+
+    missed_listing = SimplifyListing(
+        list_name="internships",
+        listing_id="sim-1",
+        company="Acme",
+        title="Quantitative Developer Program",
+        url="https://acme.wd5.myworkdayjobs.com/en-US/External/job/Toronto/Quant-Dev_R99",
+        locations=["Toronto, ON, Canada"],
+        countries={"CA"},
+        category="Quant",
+        kind="internship",
+        date_posted=None,
+    )
+
+    requested_urls: list[str] = []
+
+    class FakeSession:
+        def get(self, url: str, timeout: int = 20) -> _FakeResponse:
+            requested_urls.append(url)
+            return _FakeResponse(
+                200,
+                {
+                    "jobPostingInfo": {
+                        "jobDescription": (
+                            "<p>Build low-latency trading infrastructure and quantitative "
+                            "research pipelines with our engineering team.</p>"
+                        )
+                    }
+                },
+            )
+
+    filled, stats = fill_simplify_workday_gaps(
+        [],
+        [missed_listing],
+        session_factory=FakeSession,
+        sleep=lambda _s: None,
+    )
+    assert requested_urls == [
+        "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/External/job/Toronto/Quant-Dev_R99"
+    ]
+    assert len(filled) == 1
+    assert filled[0].source == "simplify"
+    assert "low-latency trading infrastructure" in (filled[0].description or "")
+    assert stats["reference"] == 1
+    assert stats["covered"] == 0
+    assert stats["gap_filled"] == 1
+    assert stats["descriptions_fetched"] == 1
+    assert stats["descriptions_missing"] == 0

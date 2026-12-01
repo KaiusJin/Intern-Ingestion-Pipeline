@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import html
 import json
+import re
 import sys
 import time
 from collections import Counter
@@ -19,17 +21,26 @@ from pathlib import Path
 from typing import Any
 
 from workday_collector import DEFAULT_BOARDS_PATH
+from workday_collector.boards import Board, load_boards, merge_boards
+from workday_collector.collector import collect_ats_jobs, host_key
 from workday_collector.console import configure_log_file, log
-from workday_collector.boards import load_boards
-from workday_collector.collector import collect_ats_jobs
-from workday_collector.boards import Board, merge_boards
-from workday_collector.collector import host_key
-from workday_collector.providers import Scope
-from workday_collector.simplify import fetch_simplify
-from workday_collector.stapply import collect_stapply_jobs
 from workday_collector.domain.normalized_job import NormalizedJob
+from workday_collector.providers import Scope, html_to_markdown
+from workday_collector.simplify import SimplifyListing, fetch_simplify, gap_fill_jobs
+from workday_collector.stapply import collect_stapply_jobs
 
 DEFAULT_OUT_DIR = Path("data/workday")
+
+_WORKDAY_JOB_URL = re.compile(
+    r"https?://([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[a-z]{2}/)?([^/?#]+)"
+    r"(/job/[^?#]+)",
+    re.I,
+)
+_WORKDAY_SITE_JOB_URL = re.compile(
+    r"https?://(wd\d+)\.myworkdaysite\.com/(?:[a-z]{2}-[a-z]{2}/)?recruiting/([^/?#]+)/"
+    r"([^/?#]+)(/job/[^?#]+)",
+    re.I,
+)
 
 
 def _write_jobs_jsonl_gz(path: Path, jobs: list[NormalizedJob]) -> None:
@@ -66,20 +77,133 @@ def _append_boards_to_registry(boards_path: Path, new_boards: list[Board]) -> No
     tmp.replace(boards_path)
 
 
+def _workday_cxs_detail_url(url: str) -> str | None:
+    match = _WORKDAY_JOB_URL.match(url)
+    if match:
+        tenant, pod, site, path = match[1].lower(), match[2].lower(), match[3], match[4]
+        return f"https://{tenant}.{pod}.myworkdayjobs.com/wday/cxs/{tenant}/{site}{path}"
+    match = _WORKDAY_SITE_JOB_URL.match(url)
+    if match:
+        pod, tenant, site, path = match[1].lower(), match[2].lower(), match[3], match[4]
+        return f"https://{pod}.myworkdaysite.com/wday/cxs/{tenant}/{site}{path}"
+    return None
+
+
+def fill_simplify_workday_gaps(
+    collected_jobs: list[NormalizedJob],
+    simplify_workday_listings: list[SimplifyListing],
+    *,
+    session_factory: Callable[[], Any] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[list[NormalizedJob], dict[str, Any]]:
+    """Backfill Workday jobs present in SimplifyJobs but missed by main polling, with JDs."""
+    started = time.monotonic()
+    total_ref = len(simplify_workday_listings)
+    if not simplify_workday_listings:
+        return [], {
+            "reference": 0,
+            "covered": 0,
+            "gap_filled": 0,
+            "descriptions_fetched": 0,
+            "descriptions_missing": 0,
+            "seconds": 0.0,
+        }
+
+    missed = gap_fill_jobs(simplify_workday_listings, collected_jobs)
+    covered = total_ref - len(missed)
+    if not missed:
+        elapsed = round(time.monotonic() - started, 2)
+        stats = {
+            "reference": total_ref,
+            "covered": covered,
+            "gap_filled": 0,
+            "descriptions_fetched": 0,
+            "descriptions_missing": 0,
+            "seconds": elapsed,
+        }
+        log(
+            f"SimplifyJobs Workday gap-fill done in {elapsed:.1f}s: "
+            f"{covered}/{total_ref} already covered, 0 missed"
+        )
+        return [], stats
+
+    if session_factory is None:
+        import requests
+
+        def session_factory() -> Any:
+            session = requests.Session()
+            session.headers.update(
+                {
+                    "User-Agent": "WeCanFindIntern-job-collector/1.0 (+public job boards)",
+                    "Accept": "application/json",
+                }
+            )
+            return session
+
+    session = session_factory()
+    filled: list[NormalizedJob] = []
+    fetched = 0
+    missing = 0
+    for idx, job in enumerate(missed):
+        if idx > 0:
+            sleep(0.3)
+        description = None
+        cxs_url = _workday_cxs_detail_url(job.source_url)
+        if cxs_url:
+            try:
+                resp = session.get(cxs_url, timeout=20)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    raw_desc = ((data or {}).get("jobPostingInfo") or {}).get("jobDescription")
+                    if raw_desc:
+                        text = html_to_markdown(html.unescape(raw_desc))
+                        if text and len(text) >= 40:
+                            description = text
+            except Exception as exc:
+                log(
+                    f"SimplifyJobs Workday JD fetch failed for {job.source_url}: "
+                    f"{type(exc).__name__}: {exc}",
+                    "WARN",
+                )
+        if description:
+            fetched += 1
+            filled.append(job.model_copy(update={"description": description}))
+        else:
+            missing += 1
+            filled.append(job)
+
+    elapsed = round(time.monotonic() - started, 2)
+    stats = {
+        "reference": total_ref,
+        "covered": covered,
+        "gap_filled": len(filled),
+        "descriptions_fetched": fetched,
+        "descriptions_missing": missing,
+        "seconds": elapsed,
+    }
+    log(
+        f"SimplifyJobs Workday gap-fill done in {elapsed:.1f}s: "
+        f"{covered}/{total_ref} covered, +{len(filled)} gap-filled "
+        f"(jd_ok={fetched}, jd_missing={missing})"
+    )
+    return filled, stats
+
+
 def load_workday_boards(
     boards_path: Path,
     *,
     scope: Scope,
     discover: bool = True,
-) -> tuple[list[Board], dict[str, int]]:
+) -> tuple[list[Board], list[SimplifyListing], dict[str, int]]:
     """Load Workday boards from the local registry and optionally merge discovered ones."""
     all_boards = load_boards(boards_path)
     workday_boards = [b for b in all_boards if b.provider == "workday"]
     initial_keys = {b.key for b in workday_boards}
     discovery_stats: dict[str, int] = {"registry_workday_boards": len(workday_boards)}
+    simplify_workday_listings: list[SimplifyListing] = []
 
     if not discover:
-        return workday_boards, discovery_stats
+        return workday_boards, simplify_workday_listings, discovery_stats
 
     simplify_started = time.monotonic()
     try:
@@ -90,12 +214,17 @@ def load_workday_boards(
     else:
         known = len(workday_boards)
         wd_from_simplify = [b for b in simplify.boards if b.provider == "workday"]
+        simplify_workday_listings = [
+            item for item in simplify.listings if item.platform == "workday"
+        ]
         workday_boards = merge_boards(workday_boards, wd_from_simplify)
         discovery_stats["workday_boards_from_simplify"] = len(workday_boards) - known
+        discovery_stats["simplify_workday_listings"] = len(simplify_workday_listings)
         discovery_stats["simplify_seconds"] = round(time.monotonic() - simplify_started)
         log(
             f"SimplifyJobs discovery done in {time.monotonic() - simplify_started:.1f}s: "
-            f"+{len(workday_boards) - known} Workday boards"
+            f"+{len(workday_boards) - known} Workday boards, "
+            f"{len(simplify_workday_listings)} Workday listings"
         )
 
     stapply_started = time.monotonic()
@@ -121,7 +250,7 @@ def load_workday_boards(
         discovery_stats["appended_to_registry"] = len(new_boards)
         log(f"Appended {len(new_boards)} newly discovered Workday boards to {boards_path}")
 
-    return workday_boards, discovery_stats
+    return workday_boards, simplify_workday_listings, discovery_stats
 
 
 def run_workday_collection(
@@ -150,7 +279,7 @@ def run_workday_collection(
             f"Workday collection started (boards={boards_path}, out={out_dir}, "
             f"discover={discover}, budget_seconds={budget_seconds})"
         )
-        boards, discovery_stats = load_workday_boards(
+        boards, simplify_workday_listings, discovery_stats = load_workday_boards(
             boards_path, scope=scope, discover=discover
         )
         pod_counts = Counter(host_key(board) for board in boards)
@@ -171,9 +300,20 @@ def run_workday_collection(
         )
         collect_seconds = round(time.monotonic() - collect_started, 2)
 
+        gap_filled_jobs, gap_fill_stats = fill_simplify_workday_gaps(
+            collected.jobs,
+            simplify_workday_listings,
+            session_factory=session_factory,
+            sleep=sleep,
+        )
+        all_jobs_by_fp = {job.source_fingerprint: job for job in collected.jobs}
+        for job in gap_filled_jobs:
+            all_jobs_by_fp.setdefault(job.source_fingerprint, job)
+        final_jobs = sorted(all_jobs_by_fp.values(), key=lambda job: job.source_fingerprint)
+
         jobs_path = out_dir / "jobs.jsonl.gz"
         result_path = out_dir / "result.json"
-        _write_jobs_jsonl_gz(jobs_path, collected.jobs)
+        _write_jobs_jsonl_gz(jobs_path, final_jobs)
 
         boards_ok = int(collected.stats.get("boards_ok", 0))
         boards_missing = int(collected.stats.get("boards_missing", 0))
@@ -196,12 +336,15 @@ def run_workday_collection(
             "boards_missing": boards_missing,
             "boards_failed": boards_failed,
             "boards_skipped_deadline": boards_skipped,
-            "jobs_collected": len(collected.jobs),
+            "jobs_collected": len(final_jobs),
+            "jobs_from_boards": len(collected.jobs),
+            "jobs_from_simplify_gap_fill": len(gap_filled_jobs),
             "rate_limit_cooldowns": rate_limited,
             "pods": dict(pod_counts.most_common()),
             "pod_stats": collected.pod_stats,
             "slowest_boards": collected.slowest_boards,
             "discovery": discovery_stats,
+            "simplify_gap_fill": gap_fill_stats,
             "failed_boards": list(collected.failed_boards),
             "missing_boards": list(collected.missing_boards),
             "output_files": {
@@ -238,7 +381,9 @@ def run_workday_collection(
                 log(f"  {failure}", "WARN")
         log(
             f"Workday collection finished in {total_seconds:.1f}s "
-            f"(collect={collect_seconds:.1f}s): {len(collected.jobs)} jobs from "
+            f"(collect={collect_seconds:.1f}s, gap_fill={gap_fill_stats['seconds']:.1f}s): "
+            f"{len(final_jobs)} jobs (boards={len(collected.jobs)}, "
+            f"simplify_gap_fill={len(gap_filled_jobs)}) from "
             f"{boards_polled}/{len(boards)} boards "
             f"(ok={boards_ok}, missing={boards_missing}, "
             f"failed={boards_failed}, skipped={boards_skipped}, "
