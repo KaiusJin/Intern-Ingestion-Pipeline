@@ -1,6 +1,6 @@
 # Workday Collector
 
-Standalone Workday-only job collector designed to run as a Linux CronJob (e.g. on CSC) and store collected jobs, timing/status summaries, and logs locally.
+Workday job collector designed to run as a Linux CronJob.
 
 ## Project Structure
 
@@ -20,9 +20,7 @@ Standalone Workday-only job collector designed to run as a Linux CronJob (e.g. o
 │   ├── stapply.py              # Stapply board discovery
 │   └── domain/                 # NormalizedJob, location, text normalization
 └── tests/
-    ├── test_run.py
-    ├── test_job_boards.py
-    └── test_location.py
+    └── test_smoke.py
 ```
 
 ## Usage
@@ -32,11 +30,8 @@ python -m workday_collector --out-dir data/workday
 ```
 
 ### Common options
-- `--out-dir PATH`: Output directory for `jobs.jsonl.gz`, `result.json`, and `workday.log` (default: `data/workday`).
-- `--boards PATH`: Path to `job_boards.json` (default: `config/job_boards.json`).
-- `--no-discover`: Skip SimplifyJobs / Stapply discovery and only poll Workday boards in `--boards`.
-- `--budget-seconds N`: Optional time budget in seconds (default: no timeout limit).
-- `--log-file PATH`: Optional custom log file path (default: `<out-dir>/workday.log`).
+- `--out-dir PATH`: Output directory for `jobs.jsonl.gz`, `result.json`, and `logs/` (default: `data/workday`).
+- `--log-file PATH`: Optional custom log file path (default: `<out-dir>/logs/YYYY-MM-DD_HH-MM.log`).
 
 ## Output Files
 - `jobs.jsonl.gz`: Gzipped JSONL of `NormalizedJob` records.

@@ -1,7 +1,7 @@
-"""Standalone Workday-only local collector entrypoint.
+"""Workday Collector Entrypoint.
 
-Polls all registered Workday boards in parallel across pods (each pod has its own
-sequential worker and 429 cooldown so one throttled pod does not block others)
+Polls all registered Workday boards in parallel across pods 
+Each pod has its own sequential worker and 429 cooldown so one throttled pod does not block others
 and saves the collected jobs, structured timing/status summary, and run log locally.
 """
 
@@ -193,17 +193,13 @@ def load_workday_boards(
     boards_path: Path,
     *,
     scope: Scope,
-    discover: bool = True,
 ) -> tuple[list[Board], list[SimplifyListing], dict[str, int]]:
-    """Load Workday boards from the local registry and optionally merge discovered ones."""
+    """Load Workday boards from the local registry and merge discovered ones."""
     all_boards = load_boards(boards_path)
     workday_boards = [b for b in all_boards if b.provider == "workday"]
     initial_keys = {b.key for b in workday_boards}
     discovery_stats: dict[str, int] = {"registry_workday_boards": len(workday_boards)}
     simplify_workday_listings: list[SimplifyListing] = []
-
-    if not discover:
-        return workday_boards, simplify_workday_listings, discovery_stats
 
     simplify_started = time.monotonic()
     try:
@@ -255,11 +251,7 @@ def load_workday_boards(
 
 def run_workday_collection(
     *,
-    boards_path: Path = DEFAULT_BOARDS_PATH,
     out_dir: Path = DEFAULT_OUT_DIR,
-    discover: bool = True,
-    budget_seconds: float | None = None,
-    include_new_grad: bool = False,
     log_file: Path | None = None,
     session_factory: Callable[[], Any] | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -272,15 +264,12 @@ def run_workday_collection(
 
     started_at = datetime.now(UTC)
     started_mono = time.monotonic()
-    scope = Scope(include_new_grad=include_new_grad)
+    scope = Scope()
 
     try:
-        log(
-            f"Workday collection started (boards={boards_path}, out={out_dir}, "
-            f"discover={discover}, budget_seconds={budget_seconds})"
-        )
+        log(f"Workday collection started (out={out_dir})")
         boards, simplify_workday_listings, discovery_stats = load_workday_boards(
-            boards_path, scope=scope, discover=discover
+            DEFAULT_BOARDS_PATH, scope=scope
         )
         pod_counts = Counter(host_key(board) for board in boards)
         log(
@@ -289,11 +278,9 @@ def run_workday_collection(
         )
 
         collect_started = time.monotonic()
-        deadline = collect_started + budget_seconds if budget_seconds is not None else None
         collected = collect_ats_jobs(
             boards,
             scope=scope,
-            deadline=deadline,
             session_factory=session_factory,
             sleep=sleep,
             progress=log,
@@ -318,7 +305,6 @@ def run_workday_collection(
         boards_ok = int(collected.stats.get("boards_ok", 0))
         boards_missing = int(collected.stats.get("boards_missing", 0))
         boards_failed = int(collected.stats.get("boards_failed", 0))
-        boards_skipped = int(collected.stats.get("boards_skipped_deadline", 0))
         boards_polled = boards_ok + boards_missing + boards_failed
         rate_limited = int(collected.stats.get("rate_limited", 0))
 
@@ -329,13 +315,11 @@ def run_workday_collection(
             "finished_at": finished_at.isoformat(),
             "duration_seconds": total_seconds,
             "collect_seconds": collect_seconds,
-            "budget_seconds": budget_seconds,
             "boards_total": len(boards),
             "boards_polled": boards_polled,
             "boards_ok": boards_ok,
             "boards_missing": boards_missing,
             "boards_failed": boards_failed,
-            "boards_skipped_deadline": boards_skipped,
             "jobs_collected": len(final_jobs),
             "jobs_from_boards": len(collected.jobs),
             "jobs_from_simplify_gap_fill": len(gap_filled_jobs),
@@ -361,7 +345,6 @@ def run_workday_collection(
                     f"  {pod}: {stats['duration_seconds']:.1f}s | "
                     f"ok={stats['boards_ok']}/{stats['boards_total']}, "
                     f"missing={stats['boards_missing']}, failed={stats['boards_failed']}, "
-                    f"skipped={stats['boards_skipped_deadline']}, "
                     f"jobs={stats['jobs_kept']}, 429={stats['rate_limited']}"
                 )
         if collected.slowest_boards:
@@ -386,8 +369,7 @@ def run_workday_collection(
             f"simplify_gap_fill={len(gap_filled_jobs)}) from "
             f"{boards_polled}/{len(boards)} boards "
             f"(ok={boards_ok}, missing={boards_missing}, "
-            f"failed={boards_failed}, skipped={boards_skipped}, "
-            f"429_cooldowns={rate_limited}). Saved to {out_dir}"
+            f"failed={boards_failed}, 429_cooldowns={rate_limited}). Saved to {out_dir}"
         )
         return summary
     finally:
@@ -400,32 +382,10 @@ def main(argv: list[str] | None = None) -> None:
         description="Run standalone Workday job collection and save results locally.",
     )
     parser.add_argument(
-        "--boards",
-        type=Path,
-        default=DEFAULT_BOARDS_PATH,
-        help=f"Path to board registry JSON (default: {DEFAULT_BOARDS_PATH})",
-    )
-    parser.add_argument(
         "--out-dir",
         type=Path,
         default=DEFAULT_OUT_DIR,
-        help=f"Local directory for jobs.jsonl.gz, result.json, and workday.log (default: {DEFAULT_OUT_DIR})",
-    )
-    parser.add_argument(
-        "--no-discover",
-        action="store_true",
-        help="Only poll Workday boards from --boards without fetching SimplifyJobs/Stapply.",
-    )
-    parser.add_argument(
-        "--budget-seconds",
-        type=float,
-        default=None,
-        help="Optional time budget in seconds (default: no timeout limit).",
-    )
-    parser.add_argument(
-        "--include-new-grad",
-        action="store_true",
-        help="Include new-grad roles in addition to internships/co-ops.",
+        help=f"Local directory for jobs.jsonl.gz, result.json, and logs (default: {DEFAULT_OUT_DIR})",
     )
     parser.add_argument(
         "--log-file",
@@ -435,11 +395,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     run_workday_collection(
-        boards_path=args.boards,
         out_dir=args.out_dir,
-        discover=not args.no_discover,
-        budget_seconds=args.budget_seconds,
-        include_new_grad=args.include_new_grad,
         log_file=args.log_file,
     )
 

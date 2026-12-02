@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import logging
 import random
 import threading
@@ -14,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from workday_collector.boards import Board
-from workday_collector.providers import FETCHERS, BoardResult, Scope
+from workday_collector.providers import BoardResult, Scope, fetch_workday
 from workday_collector.domain.normalized_job import NormalizedJob
 
 logger = logging.getLogger(__name__)
@@ -40,10 +39,6 @@ class BoardFetchError(RuntimeError):
     pass
 
 
-class _DeadlineReached(Exception):
-    pass
-
-
 @dataclass
 class AtsCollection:
     jobs: list[NormalizedJob]
@@ -66,7 +61,6 @@ def _http_getter(
     *,
     sleep: Callable[[float], None],
     clock: Callable[[], float],
-    deadline: float | None,
     min_interval: float,
     stats: Counter[str],
     stats_lock: threading.Lock | None = None,
@@ -74,18 +68,13 @@ def _http_getter(
 ):
     state = {"last": 0.0, "level": 0}
 
-    def wait(seconds: float) -> None:
-        if deadline is not None and clock() + seconds > deadline:
-            raise _DeadlineReached
-        sleep(seconds)
-
     def get(url: str, params: dict[str, Any] | None = None, json: Any = None) -> Any:
         transient = 0
         last_error = ""
         while True:
             gap = state["last"] + min_interval - clock()
             if gap > 0:
-                wait(gap)
+                sleep(gap)
             state["last"] = clock()
             try:
                 if json is None:
@@ -112,13 +101,13 @@ def _http_getter(
                 else:
                     cooldown = ladder[min(state["level"], len(ladder) - 1)]
                 state["level"] = min(state["level"] + 1, len(ladder) - 1)
-                wait(cooldown * random.uniform(0.9, 1.2))
+                sleep(cooldown * random.uniform(0.9, 1.2))
                 continue
             if status is None or status in TRANSIENT_STATUS:
                 last_error = last_error if status is None else f"HTTP {status}"
                 if transient >= len(TRANSIENT_BACKOFF_SECONDS):
                     raise BoardFetchError(f"gave up after {transient + 1} attempts: {last_error}")
-                wait(TRANSIENT_BACKOFF_SECONDS[transient] * random.uniform(0.8, 1.2))
+                sleep(TRANSIENT_BACKOFF_SECONDS[transient] * random.uniform(0.8, 1.2))
                 transient += 1
                 continue
             if state["level"]:
@@ -136,8 +125,6 @@ def collect_ats_jobs(
     boards: Iterable[Board],
     *,
     scope: Scope | None = None,
-    concurrency: int = 4,
-    deadline: float | None = None,
     session_factory: Callable[[], Any] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
@@ -145,16 +132,8 @@ def collect_ats_jobs(
     progress: Callable[[str], None] | None = None,
     progress_every: float = 60.0,
 ) -> AtsCollection:
-    """Fetch boards with one worker pool per API host.
-
-    Each Workday pod gets one sequential worker and each JSON board API
-    ``concurrency`` workers, so a throttled host only slows itself. The board
-    order is rotated per run (``rotation_seed``, default: the current hour) so
-    boards cut off by the deadline are reached first on a later run. A board
-    that fails is reported, never fatal. ``progress`` receives a status line at
-    most every ``progress_every`` seconds, so a long shard is visible in its log.
-    """
-    scope = dataclasses.replace(scope or Scope(), deadline=deadline, clock=clock)
+    """Fetch boards with one worker pool per API host."""
+    scope = scope or Scope()
     if session_factory is None:
         import requests
 
@@ -187,7 +166,6 @@ def collect_ats_jobs(
             "boards_ok": 0,
             "boards_missing": 0,
             "boards_failed": 0,
-            "boards_skipped_deadline": 0,
             "jobs_kept": 0,
             "rate_limited": 0,
             "duration_seconds": 0.0,
@@ -212,8 +190,7 @@ def collect_ats_jobs(
             f"ATS progress {(last_progress - started) / 60:.0f} min: "
             f"{sum(done.values())}/{sum(totals.values())} boards "
             f"(ok={stats['boards_ok']}, missing={stats['boards_missing']}, "
-            f"failed={stats['boards_failed']}, "
-            f"skipped_deadline={stats['boards_skipped_deadline']}), "
+            f"failed={stats['boards_failed']}), "
             f"{len(seen)} jobs, {stats['rate_limited']} 429 cooldowns"
             + (f"; unfinished hosts: {hosts}" if hosts else "")
         )
@@ -229,12 +206,7 @@ def collect_ats_jobs(
         with lock:
             done[key] += 1
             pod = pod_stats[key]
-            if isinstance(error, _DeadlineReached):
-                result.stats["boards_skipped_deadline"] += 1
-                pod["boards_skipped_deadline"] += 1
-                status = "skipped_deadline"
-                jobs_count = 0
-            elif error is not None:
+            if error is not None:
                 result.stats["boards_failed"] += 1
                 pod["boards_failed"] += 1
                 result.failed_boards.append(f"{label} ({error})")
@@ -250,8 +222,6 @@ def collect_ats_jobs(
             else:
                 result.stats["boards_ok"] += 1
                 pod["boards_ok"] += 1
-                if outcome.truncated:
-                    result.stats["boards_truncated"] += 1
                 result.stats[f"{board.provider}_postings_listed"] += outcome.listed
                 for job in outcome.jobs:
                     seen[job.source_fingerprint] = job
@@ -259,16 +229,15 @@ def collect_ats_jobs(
                 pod["jobs_kept"] += len(outcome.jobs)
                 status = "ok"
                 jobs_count = len(outcome.jobs)
-            if status != "skipped_deadline":
-                board_timings.append(
-                    {
-                        "board": label,
-                        "pod": key,
-                        "seconds": round(elapsed, 2),
-                        "status": status,
-                        "jobs": jobs_count,
-                    }
-                )
+            board_timings.append(
+                {
+                    "board": label,
+                    "pod": key,
+                    "seconds": round(elapsed, 2),
+                    "status": status,
+                    "jobs": jobs_count,
+                }
+            )
             report_progress()
 
     def worker(key: str, queue: deque[Board]) -> None:
@@ -281,7 +250,6 @@ def collect_ats_jobs(
             session_factory(),
             sleep=sleep,
             clock=clock,
-            deadline=deadline,
             min_interval=WORKDAY_MIN_INTERVAL_SECONDS if key.startswith("workday:") else 0.0,
             stats=result.stats,
             stats_lock=lock,
@@ -293,12 +261,9 @@ def collect_ats_jobs(
                     if not queue:
                         return
                     board = queue.popleft()
-                if deadline is not None and clock() > deadline:
-                    record(board, None, _DeadlineReached(), 0.0)
-                    continue
                 board_started = clock()
                 try:
-                    record(board, FETCHERS[board.provider](board, get, scope), None, clock() - board_started)
+                    record(board, fetch_workday(board, get, scope), None, clock() - board_started)
                 except Exception as exc:
                     record(board, None, exc, clock() - board_started)
         finally:
@@ -308,11 +273,7 @@ def collect_ats_jobs(
                     pod_stats[key]["duration_seconds"], pod_elapsed
                 )
 
-    workers = [
-        (key, queue)
-        for key, queue in queues.items()
-        for _ in range(1 if key.startswith("workday:") else max(1, concurrency))
-    ]
+    workers = list(queues.items())
     with ThreadPoolExecutor(max_workers=max(1, len(workers))) as pool:
         for future in [pool.submit(worker, key, queue) for key, queue in workers]:
             future.result()

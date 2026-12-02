@@ -1,38 +1,17 @@
-"""Source-neutral posting contract shared by ingestion adapters."""
+"""Posting contract shared with downstream ingestion."""
 
 from __future__ import annotations
 
 import hashlib
-from datetime import date, datetime
+from datetime import date
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from pydantic import BaseModel, Field
 
 
-class Salary(BaseModel):
-    interval: str | None = None
-    minimum: float | None = None
-    maximum: float | None = None
-    currency: str | None = None
-    source: str | None = None
-
-
-class CompanyDetails(BaseModel):
-    industry: str | None = None
-    url: str | None = None
-    direct_url: str | None = None
-    logo_url: str | None = None
-    addresses: str | None = None
-    employee_count_label: str | None = None
-    revenue_label: str | None = None
-    description: str | None = None
-    rating: float | None = None
-    reviews_count: int | None = None
-
-
 class NormalizedJob(BaseModel):
-    """Stable provider-independent input used by canonicalization."""
+    """Normalized Workday / SimplifyJobs posting record."""
 
     source_fingerprint: str
     source: str
@@ -45,15 +24,7 @@ class NormalizedJob(BaseModel):
     date_posted: date | None = None
     employment_types: list[str] = Field(default_factory=list)
     is_remote: bool | None = None
-    job_function: str | None = None
     description: str | None = None
-    contact_emails: list[str] = Field(default_factory=list)
-    salary: Salary | None = None
-    company: CompanyDetails = Field(default_factory=CompanyDetails)
-    source_skills: list[str] = Field(default_factory=list)
-    vacancy_count: int | None = None
-    work_from_home_type: str | None = None
-    details_fetched_at: datetime | None = None
     raw: dict[str, Any]
 
 

@@ -1,4 +1,4 @@
-"""ATS board registry: which company boards to poll, and how to find new ones."""
+"""Workday board registry and URL parsing."""
 
 from __future__ import annotations
 
@@ -7,19 +7,9 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import unquote
 
-PROVIDERS = ("greenhouse", "lever", "ashby", "workday")
+PROVIDERS = ("workday",)
 
-_URL_PATTERNS = {
-    "greenhouse": re.compile(
-        r"(?:boards|job-boards)(?:\.eu)?\.greenhouse\.io/(?:embed/job_(?:app|board)\?for=)?"
-        r"([A-Za-z0-9_-]+)",
-        re.I,
-    ),
-    "lever": re.compile(r"jobs\.(?:eu\.)?lever\.co/([A-Za-z0-9_.-]+)", re.I),
-    "ashby": re.compile(r"jobs\.ashbyhq\.com/([A-Za-z0-9_.%-]+)", re.I),
-}
 _WORKDAY_JOBS = re.compile(
     r"https?://([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[a-z]{2}/)?([A-Za-z0-9_-]+)",
     re.I,
@@ -29,7 +19,6 @@ _WORKDAY_SITE = re.compile(
     r"([A-Za-z0-9_-]+)",
     re.I,
 )
-_NOT_TOKENS = {"embed", "jobs", "v1", "api", "boards", "job_app", "job_board"}
 
 
 @dataclass(frozen=True, order=True)
@@ -43,24 +32,8 @@ class Board:
         return self.provider, self.token.casefold()
 
 
-def board_from_url(url: str | None, company: str | None = None) -> Board | None:
-    """Return the ATS board a posting URL belongs to, or None for other hosts."""
-    if not url:
-        return None
-    workday = workday_token(url)
-    if workday:
-        return Board("workday", workday, company or None)
-    for provider, pattern in _URL_PATTERNS.items():
-        match = pattern.search(url)
-        if match:
-            token = unquote(match[1]).strip()
-            if token and token.casefold() not in _NOT_TOKENS:
-                return Board(provider, token, company or None)
-    return None
-
-
 def workday_token(url: str) -> str | None:
-    """Workday boards are ``host/tenant/site``; the CXS API lives on the same host."""
+    """Return ``host/tenant/site`` for a Workday posting URL, else None."""
     match = _WORKDAY_JOBS.match(url)
     if match:
         tenant, pod, site = match[1].lower(), match[2].lower(), match[3]
@@ -73,66 +46,12 @@ def workday_token(url: str) -> str | None:
     return None
 
 
-_GH_JID = re.compile(r"[?&#]gh_jid=(\d+)", re.I)
-_HOST_NOISE = {
-    "www",
-    "careers",
-    "career",
-    "jobs",
-    "job",
-    "apply",
-    "boards",
-    "join",
-    "work",
-    "com",
-    "co",
-    "io",
-    "ai",
-    "net",
-    "org",
-    "us",
-    "app",
-    "en",
-    "hire",
-    "talent",
-}
-
-
-def greenhouse_embed_candidates(url: str | None) -> tuple[str, list[str]] | None:
-    """For a company page embedding Greenhouse (``?gh_jid=``), return the job id and
-    plausible board tokens derived from the host (``careers.withwaymo.com`` ->
-    ``withwaymo``, ``waymo``). Callers confirm a token against the Greenhouse API."""
+def board_from_url(url: str | None, company: str | None = None) -> Board | None:
+    """Return the Workday board a posting URL belongs to, or None."""
     if not url:
         return None
-    match = _GH_JID.search(url)
-    if not match:
-        return None
-    host = re.sub(r"^https?://", "", url, flags=re.I).split("/", 1)[0].lower()
-    labels = [label for label in re.split(r"[.-]", host) if label and label not in _HOST_NOISE]
-    candidates: list[str] = []
-    for label in labels:
-        for variant in (
-            label,
-            re.sub(r"^(with|join|life\s*at|team)", "", label),
-            re.sub(r"(careers?|jobs|hq|inc|corp)$", "", label),
-        ):
-            if variant and len(variant) > 1 and variant not in candidates:
-                candidates.append(variant)
-    if len(labels) > 1:
-        candidates.append("".join(labels))
-    # Hosted boards such as app.careerpuck.com/job-board/lyft/... carry the company in the path.
-    path = re.sub(r"^https?://[^/]+", "", url, flags=re.I).split("?", 1)[0]
-    for segment in path.strip("/").split("/"):
-        segment = segment.lower()
-        if (
-            segment
-            and not segment.isdigit()
-            and segment not in _HOST_NOISE | {"job-board", "search"}
-            and segment not in candidates
-            and re.fullmatch(r"[a-z0-9_-]{2,40}", segment)
-        ):
-            candidates.append(segment)
-    return match[1], candidates
+    token = workday_token(url)
+    return Board("workday", token, company or None) if token else None
 
 
 def merge_boards(*groups: Iterable[Board]) -> list[Board]:
@@ -155,23 +74,3 @@ def load_boards(path: Path) -> list[Board]:
         if provider in PROVIDERS and token:
             boards.append(Board(provider, token, (row.get("company") or "").strip() or None))
     return merge_boards(boards)
-
-
-def save_boards(path: Path, boards: Iterable[Board], *, note: str) -> None:
-    rows = [
-        {"provider": b.provider, "token": b.token, "company": b.company}
-        for b in merge_boards(boards)
-    ]
-    path.write_text(
-        json.dumps({"note": note, "boards": rows}, indent=1, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-
-
-def boards_from_listings(listings: Iterable[dict]) -> list[Board]:
-    """Extract boards from listing rows shaped like ``{"url": ..., "company_name": ...}``."""
-    return merge_boards(
-        board
-        for row in listings
-        if (board := board_from_url(row.get("url"), row.get("company_name"))) is not None
-    )

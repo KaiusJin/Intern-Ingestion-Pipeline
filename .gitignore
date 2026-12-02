@@ -1,5 +1,6 @@
 .venv/
 __pycache__/
+config/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
