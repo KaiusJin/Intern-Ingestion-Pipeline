@@ -38,7 +38,7 @@ python -m workday_collector --out-dir data/workday
 - `result.json`: Structured run summary (`started_at`, `finished_at`, `duration_seconds`, `collect_seconds`, `boards_total`, `boards_polled`, `boards_ok`, `boards_missing`, `boards_failed`, `boards_skipped_deadline`, `jobs_collected`, `rate_limit_cooldowns`, `pods`).
 - `workday.log`: Timestamped run log with periodic progress, 429 cooldowns, and total elapsed time.
 
-## Example CronJob (daily at 02:00)
+## Run CronJob
 
 ```cron
 0 2 * * * cd /path/to/intern-ingestion-pipeline && .venv/bin/python -m workday_collector --out-dir data/workday
