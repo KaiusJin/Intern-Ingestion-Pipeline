@@ -96,8 +96,7 @@ def _build_workday_job(
     hint_countries: set[str],
     posted: date | None,
     description: str | None,
-    is_remote: bool | None,
-    raw: dict[str, Any],
+    is_remote: bool,
     scope: Scope,
 ) -> NormalizedJob | None:
     countries = set(hint_countries)
@@ -113,6 +112,9 @@ def _build_workday_job(
     countries &= scope.countries
     if not countries and not remote:
         return None
+    picked = pick_location(locations, countries)
+    if not picked.normalized and remote:
+        picked = parse_location("Remote")
     return NormalizedJob(
         source_fingerprint=build_source_fingerprint("workday", job_id, url),
         source="workday",
@@ -121,12 +123,11 @@ def _build_workday_job(
         direct_url=url,
         title=title.strip(),
         company_name=board.company or board.token,
-        location_text=pick_location(locations, countries) or ("Remote" if remote else None),
+        ats_board=board.token,
+        location=picked,
         date_posted=posted,
-        employment_types=["internship"],
-        is_remote=remote or None,
+        is_remote=bool(remote or picked.normalized == "remote"),
         description=description,
-        raw={"ats_board": board.token, "ats_kind": "internship", **raw},
     )
 
 
@@ -194,8 +195,7 @@ def fetch_workday(board: Board, get: HttpGet, scope: Scope) -> BoardResult:
             hint_countries=countries_in(country),
             posted=_workday_posted(info),
             description=html_to_markdown(info.get("jobDescription")),
-            is_remote=info.get("remoteType") == "Remote" or None,
-            raw={"ats_time_type": info.get("timeType")},
+            is_remote=info.get("remoteType") == "Remote",
             scope=scope,
         )
         if job is not None:

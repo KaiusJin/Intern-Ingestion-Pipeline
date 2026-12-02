@@ -7,7 +7,7 @@ from collections.abc import Iterable
 
 from workday_collector.domain.location import (
     COUNTRY_NAMES,
-    clean_location_display,
+    Location,
     parse_location,
 )
 
@@ -80,16 +80,24 @@ def countries_in(text: str | None) -> set[str]:
     return found
 
 
-def pick_location(candidates: Iterable[str | None], countries: set[str]) -> str | None:
-    """Pick and normalize one in-scope display location via domain.location."""
+def pick_location(candidates: Iterable[str | None], countries: set[str]) -> Location:
+    """Pick and parse one in-scope Location via domain.location."""
     chunks = [chunk for text in candidates for chunk in _chunks(text)]
-    known = next(iter(countries)) if len(countries) == 1 else None
     for chunk in chunks:
-        loc = parse_location(chunk, known_country=known)
+        loc = parse_location(chunk)
         if loc.normalized == "remote":
-            return "Remote"
+            return loc
         if loc.country_code in countries:
-            return clean_location_display(chunk, known_country=loc.country_code)
+            return loc
+    known = next(iter(countries)) if len(countries) == 1 else None
     if known:
-        return clean_location_display(chunks[0], known_country=known) if chunks else COUNTRY_NAMES[known]
-    return clean_location_display(chunks[0]) if chunks else None
+        for chunk in chunks:
+            loc = parse_location(chunk, known_country=known)
+            if loc.country_code in countries:
+                return loc
+        return (
+            parse_location(chunks[0], known_country=known)
+            if chunks
+            else parse_location(COUNTRY_NAMES[known])
+        )
+    return parse_location(chunks[0]) if chunks else Location()

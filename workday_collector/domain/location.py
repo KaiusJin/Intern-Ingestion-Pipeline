@@ -83,6 +83,7 @@ class _Candidate:
     name: str = ""
     population: int = 0
     fuzzy: bool = False
+    is_alias: bool = False
 
 
 def _load_country_index() -> tuple[dict[str, str], dict[str, str]]:
@@ -155,23 +156,28 @@ def _load_city_index() -> dict[str, list[_Candidate]]:
         elif country == "US" and (country, admin1) in _REGION_NAMES:
             region = admin1
 
-        cand = _Candidate("city", country, region, clean_name, population=pop)
-        keys = {key}
+        primary = _Candidate("city", country, region, clean_name, population=pop)
+        index.setdefault(key, []).append(primary)
+        alt_keys: set[str] = set()
         for alt in city.get("alternatenames") or ():
             alt_clean = _strip_accents(alt)
             if alt_clean.isascii():
                 alt_key = _norm_key(alt_clean)
-                if len(alt_key) >= 2:
-                    keys.add(alt_key)
-        for k in keys:
-            index.setdefault(k, []).append(cand)
+                if len(alt_key) >= 2 and alt_key != key:
+                    alt_keys.add(alt_key)
+        if alt_keys:
+            alias_cand = _Candidate(
+                "city", country, region, clean_name, population=pop, is_alias=True
+            )
+            for k in alt_keys:
+                index.setdefault(k, []).append(alias_cand)
 
     # Fold common metro areas directly into the city index.
     for key, (cc, rc, display) in AREA_DEFINITIONS.items():
         index.setdefault(key, []).append(_Candidate("city", cc, rc, display, population=1_000_000))
 
     for items in index.values():
-        items.sort(key=lambda c: c.population, reverse=True)
+        items.sort(key=lambda c: (not c.is_alias, c.population), reverse=True)
     return index
 
 
@@ -194,12 +200,9 @@ _FUZZY_CITY_VOCAB: list[str] = sorted(
 
 
 class Location(BaseModel):
-    raw: str | None = None
     city: str | None = None
     region_code: str | None = None
-    region_name: str | None = None
     country_code: str | None = None
-    country_name: str | None = None
     normalized: str = ""
 
 
@@ -272,38 +275,49 @@ def _resolve_tokens(
     """Resolve (city, region_code, country_code) globally across all tokens."""
     token_cands = [_candidates_for_token(part) for part in parts]
     anchor_country = COUNTRY_ALIASES.get(_norm_key(known_country)) if known_country else None
-    all_cands = (
-        [*token_cands, [_Candidate("country", anchor_country, name=COUNTRY_NAMES[anchor_country])]]
-        if anchor_country
-        else token_cands
-    )
 
     hypotheses: set[tuple[str, str | None]] = set()
-    for cands in all_cands:
+    for cands in token_cands:
         for c in cands:
             hypotheses.add((c.country_code, c.region_code))
             if c.region_code is not None:
                 hypotheses.add((c.country_code, None))
 
     if not hypotheses:
-        return _strip_accents(parts[0]), None, None
+        return _strip_accents(parts[0]), None, anchor_country
 
-    def score(hyp: tuple[str, str | None]) -> tuple[int, int, int, int, int]:
+    def score(hyp: tuple[str, str | None]) -> tuple[int, int, int, int, int, int, int, int]:
         h_country, h_region = hyp
-        matched = exact = anchors = region_hits = max_pop = 0
-        for cands in all_cands:
+        matched = exact = primary = anchors = explicit_region_hits = max_pop = 0
+        for cands in token_cands:
             compat = [c for c in cands if _is_compatible(c, h_country, h_region)]
             if not compat:
                 continue
             matched += 1
             if any(not c.fuzzy for c in compat):
                 exact += 1
+            if any(not c.fuzzy and not c.is_alias for c in compat):
+                primary += 1
             if len({c.country_code for c in cands}) == 1:
                 anchors += 1
-            if h_region is not None and any(c.region_code == h_region for c in compat):
-                region_hits += 1
-            max_pop = max(max_pop, *(c.population for c in compat))
-        return (matched, exact, anchors, region_hits, max_pop)
+            if h_region is not None and any(
+                c.kind == "region" and c.region_code == h_region for c in compat
+            ):
+                explicit_region_hits += 1
+            pop_pool = [c for c in compat if not c.is_alias] or compat
+            max_pop = max(max_pop, *(c.population for c in pop_pool))
+        anchor_match = 1 if (anchor_country and h_country == anchor_country) else 0
+        has_region = 1 if h_region is not None else 0
+        return (
+            matched,
+            exact,
+            primary,
+            anchors,
+            anchor_match,
+            explicit_region_hits,
+            max_pop,
+            has_region,
+        )
 
     best_country, best_region = max(hypotheses, key=score)
 
@@ -340,7 +354,7 @@ def parse_location(value: str | None, *, known_country: str | None = None) -> Lo
     raw = value.strip()
 
     if _REMOTE_RE.search(raw):
-        return Location(raw=raw, normalized="remote")
+        return Location(normalized="remote")
 
     parts = [part.strip() for part in raw.split(",") if part.strip()]
     if len(parts) == 1 and not _exact_candidates(_norm_key(parts[0])):
@@ -348,21 +362,36 @@ def parse_location(value: str | None, *, known_country: str | None = None) -> Lo
         if len(alt_parts) > 1:
             parts = alt_parts
     if not parts:
-        return Location(raw=raw)
+        return Location()
 
     city, region, country = _resolve_tokens(parts, known_country=known_country)
-    region_name = _REGION_NAMES.get((country, region)) if (country and region) else None
-    country_name = COUNTRY_NAMES.get(country) if country else None
     normalized_parts = [_norm_key(item) for item in (city, region, country) if item]
     return Location(
-        raw=raw,
         city=city,
         region_code=region,
-        region_name=region_name,
         country_code=country,
-        country_name=country_name,
         normalized="|".join(normalized_parts),
     )
+
+
+def format_location_display(location: Location, fallback: str | None = None) -> str | None:
+    """Format an already-parsed Location into one user-facing display string."""
+    if location.normalized == "remote":
+        return "Remote"
+    if location.country_code or location.region_code:
+        region_name = (
+            _REGION_NAMES.get((location.country_code, location.region_code))
+            if (location.country_code and location.region_code)
+            else None
+        )
+        country_name = COUNTRY_NAMES.get(location.country_code) if location.country_code else None
+        parts = [
+            location.city,
+            region_name or location.region_code,
+            country_name or location.country_code,
+        ]
+        return ", ".join(part for part in parts if part) or fallback
+    return fallback or location.city
 
 
 def clean_location_display(value: str | None, *, known_country: str | None = None) -> str | None:
@@ -370,14 +399,4 @@ def clean_location_display(value: str | None, *, known_country: str | None = Non
     if not value or not value.strip():
         return None
     raw = value.strip()
-    location = parse_location(raw, known_country=known_country)
-    if location.normalized == "remote":
-        return "Remote"
-    if location.country_code or location.region_code:
-        parts = [
-            location.city,
-            location.region_name or location.region_code,
-            location.country_name or location.country_code,
-        ]
-        return ", ".join(part for part in parts if part) or raw
-    return raw
+    return format_location_display(parse_location(raw, known_country=known_country), fallback=raw)

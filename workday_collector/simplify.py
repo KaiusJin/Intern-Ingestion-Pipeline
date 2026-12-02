@@ -205,18 +205,10 @@ def gap_fill_jobs(
             direct_url=listing.url,
             title=listing.title,
             company_name=listing.company or None,
-            location_text=pick_location(listing.locations, listing.countries),
+            location=pick_location(listing.locations, listing.countries),
             date_posted=_posted(listing.date_posted),
-            employment_types=["internship"],
-            is_remote=any(parse_location(loc).normalized == "remote" for loc in listing.locations)
-            or None,
-            raw={
-                "via": "simplify",
-                "list": listing.list_name,
-                "category": listing.category,
-                "platform": listing.platform,
-                "ats_kind": listing.kind,
-            },
+            is_remote=any(parse_location(loc).normalized == "remote" for loc in listing.locations),
+            raw={"via": "simplify"},
         )
         jobs[job.source_fingerprint] = job
     return sorted(jobs.values(), key=lambda job: job.source_fingerprint)

@@ -9,6 +9,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from pydantic import BaseModel, Field
 
+from workday_collector.domain.location import Location
+
 
 class NormalizedJob(BaseModel):
     """Normalized Workday / SimplifyJobs posting record."""
@@ -20,12 +22,12 @@ class NormalizedJob(BaseModel):
     direct_url: str | None = None
     title: str
     company_name: str | None = None
-    location_text: str | None = None
+    ats_board: str | None = None
+    location: Location = Field(default_factory=Location)
     date_posted: date | None = None
-    employment_types: list[str] = Field(default_factory=list)
-    is_remote: bool | None = None
+    is_remote: bool = False
     description: str | None = None
-    raw: dict[str, Any]
+    raw: dict[str, Any] = Field(default_factory=dict)
 
 
 def build_source_fingerprint(
