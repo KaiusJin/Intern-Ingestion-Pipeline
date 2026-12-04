@@ -1,0 +1,30 @@
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.txt
+            cloud/requirements.txt
+      - run: python -m pip install -r requirements.txt -r cloud/requirements.txt 'pytest>=8,<9' 'ruff>=0.12,<1.0'
+      - run: ruff check .
+      - run: python -m pytest -q -p no:warnings
