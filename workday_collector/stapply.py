@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from workday_collector.boards import Board, board_from_url, merge_boards
-from workday_collector.providers import Scope
+from workday_collector.location import SCOPE_COUNTRIES
 
 STAPPLY_PARQUET = "https://stapply.ai/data/jobs.parquet"
 _INTERN_SQL = (
@@ -27,13 +27,11 @@ class StapplyCollection:
     stats: Counter[str] = field(default_factory=Counter)
 
 
-def fetch_stapply_workday_rows(
-    scope: Scope, source: str = STAPPLY_PARQUET
-) -> list[dict[str, Any]]:
+def fetch_stapply_workday_rows(source: str = STAPPLY_PARQUET) -> list[dict[str, Any]]:
     """Query only Workday board URL columns from the remote Parquet file."""
     import duckdb
 
-    countries = sorted(scope.countries)
+    countries = sorted(SCOPE_COUNTRIES)
     placeholders = ", ".join("?" for _ in countries)
     sql = (
         "SELECT DISTINCT url, apply_url, company FROM read_parquet(?) "
@@ -53,12 +51,11 @@ def fetch_stapply_workday_rows(
 
 
 def collect_stapply_jobs(
-    scope: Scope,
     *,
-    fetch_rows: Callable[[Scope], list[dict[str, Any]]] = fetch_stapply_workday_rows,
+    fetch_rows: Callable[[], list[dict[str, Any]]] = fetch_stapply_workday_rows,
 ) -> StapplyCollection:
     """Return Workday boards discovered in Stapply."""
-    rows = fetch_rows(scope)
+    rows = fetch_rows()
     found: list[Board] = []
     for row in rows:
         for url in (row.get("url"), row.get("apply_url")):

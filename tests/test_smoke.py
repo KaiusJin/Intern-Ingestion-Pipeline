@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Any, ClassVar
 
 from workday_collector import DEFAULT_BOARDS_PATH, load_boards
-from workday_collector.domain.location import clean_location_display, parse_location
+from workday_collector.location import format_location_display, parse_location
 from workday_collector.run import main, run_workday_collection
 
 
@@ -24,6 +24,8 @@ def test_all_modules_importable() -> None:
         "workday_collector.run",
         "workday_collector.simplify",
         "workday_collector.stapply",
+        "workday_collector.location",
+        "workday_collector.work_mode",
         "workday_collector.domain.location",
         "workday_collector.domain.normalized_job",
     )
@@ -39,7 +41,7 @@ def test_registry_loads() -> None:
 def test_location_parser_runs() -> None:
     loc = parse_location("Toronto, Ontario, Canada")
     assert loc.country_code == "CA"
-    assert clean_location_display("Remote") == "Remote"
+    assert format_location_display(parse_location("Remote")) == "Remote"
 
 
 def test_cli_help_runs() -> None:
@@ -71,12 +73,12 @@ def test_run_workday_collection_smoke(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
         workday_run,
         "fetch_simplify",
-        lambda _scope: SimpleNamespace(boards=[], listings=[]),
+        lambda: SimpleNamespace(boards=[], listings=[]),
     )
     monkeypatch.setattr(
         workday_run,
         "collect_stapply_jobs",
-        lambda _scope: SimpleNamespace(boards=[]),
+        lambda: SimpleNamespace(boards=[]),
     )
 
     class _Resp:

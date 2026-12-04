@@ -26,7 +26,7 @@ from workday_collector.boards import Board
 from workday_collector.console import log as console_log
 from workday_collector.domain.normalized_job import NormalizedJob
 from workday_collector.ops import HttpMetrics, ResourceSampler, human_bytes
-from workday_collector.providers import BoardResult, Scope, fetch_workday
+from workday_collector.providers import BoardResult, fetch_workday
 from workday_collector.throttle import (
     CLOUDFLARE_BACKOFF_SECONDS,
     CLOUDFLARE_CHALLENGE_ABORT,
@@ -431,7 +431,6 @@ def describe_unexpected(exc: BaseException) -> str:
 def collect_ats_jobs(
     boards: Iterable[Board],
     *,
-    scope: Scope | None = None,
     session_factory: Callable[[], Any] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
@@ -449,7 +448,6 @@ def collect_ats_jobs(
     events: JsonlArchive | None = None,
 ) -> AtsCollection:
     """Fetch boards with one sequential worker per pod, under one global request budget."""
-    scope = scope or Scope()
     config = config or CollectorConfig()
     if progress_every is not None:
         config.progress_every = progress_every
@@ -696,7 +694,7 @@ def collect_ats_jobs(
                     return {"elapsed": clock() - t0, "requests": client.requests - n0}
 
                 try:
-                    outcome = fetch_workday(board, client, scope, seen, full=full)
+                    outcome = fetch_workday(board, client, seen, full=full)
                 except RateLimitedError as exc:
                     if board in retried:
                         record(board, key, "failed", error=exc, **spent())

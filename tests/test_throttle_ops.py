@@ -25,7 +25,7 @@ from workday_collector.history import (
     write_run_history,
 )
 from workday_collector.ops import HttpMetrics, latency_summary
-from workday_collector.providers import Scope, fetch_workday
+from workday_collector.providers import fetch_workday
 from workday_collector.seen import SeenStore, posting_id
 from workday_collector.throttle import (
     CLOUDFLARE_CHALLENGE_ABORT,
@@ -336,14 +336,14 @@ def test_fetch_workday_skips_known_ids_in_incremental_mode() -> None:
     client = make_client(session, clock)
     board = Board("workday", "acme.wd1.myworkdayjobs.com/acme/External", "Acme")
     seen = SeenStore()
-    first = fetch_workday(board, client, Scope(), seen, full=True)
+    first = fetch_workday(board, client, seen, full=True)
     assert len(first.jobs) == 1 and session.details == 1
     assert first.raw[0]["detail"] == DETAIL and first.raw[0]["listing"] == POSTING
     # fetch_workday only reads the store; the caller records what it shipped.
     assert seen.stats()["postings"] == 0
     for job_id, job in first.resolved:
         seen.add(board.token, job_id, job)
-    second = fetch_workday(board, client, Scope(), seen, full=False)
+    second = fetch_workday(board, client, seen, full=False)
     assert second.jobs == [] and second.known == 1 and session.details == 1
 
 
@@ -371,10 +371,10 @@ def _run(
     monkeypatch.setattr(
         workday_run,
         "fetch_simplify",
-        lambda _s: SimpleNamespace(boards=[], listings=[]),
+        lambda: SimpleNamespace(boards=[], listings=[]),
     )
     monkeypatch.setattr(
-        workday_run, "collect_stapply_jobs", lambda _s: SimpleNamespace(boards=[])
+        workday_run, "collect_stapply_jobs", lambda: SimpleNamespace(boards=[])
     )
     return workday_run.run_workday_collection(
         out_dir=tmp_path / "out",

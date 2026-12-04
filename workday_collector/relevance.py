@@ -1,15 +1,8 @@
-"""Title filtering and thin location delegation for ATS postings."""
+"""Title filtering for Workday postings. Location scope lives in ``workday_collector.location``."""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
-
-from workday_collector.domain.location import (
-    COUNTRY_NAMES,
-    Location,
-    parse_location,
-)
 
 # Strong signals mark a CS role even next to a business word.
 CS_TITLE = re.compile(
@@ -50,8 +43,6 @@ INTERN_TITLE = re.compile(
     re.IGNORECASE,
 )
 
-_SPLIT = re.compile(r"[;|/\n]| or | and |·")
-
 
 def title_kind(title: str, *, intern_hint: bool = False) -> str | None:
     """Return 'internship' for in-scope CS internship/co-op titles, else None."""
@@ -64,40 +55,3 @@ def title_kind(title: str, *, intern_hint: bool = False) -> str | None:
     if intern_hint or INTERN_TITLE.search(title):
         return "internship"
     return None
-
-
-def _chunks(text: str | None) -> list[str]:
-    return [c.strip() for c in _SPLIT.split(text or "") if c.strip()]
-
-
-def countries_in(text: str | None) -> set[str]:
-    """Extract recognized CA/US country codes from a multi-location string."""
-    found: set[str] = set()
-    for chunk in _chunks(text):
-        code = parse_location(chunk).country_code
-        if code in COUNTRY_NAMES:
-            found.add(code)
-    return found
-
-
-def pick_location(candidates: Iterable[str | None], countries: set[str]) -> Location:
-    """Pick and parse one in-scope Location via domain.location."""
-    chunks = [chunk for text in candidates for chunk in _chunks(text)]
-    for chunk in chunks:
-        loc = parse_location(chunk)
-        if loc.normalized == "remote":
-            return loc
-        if loc.country_code in countries:
-            return loc
-    known = next(iter(countries)) if len(countries) == 1 else None
-    if known:
-        for chunk in chunks:
-            loc = parse_location(chunk, known_country=known)
-            if loc.country_code in countries:
-                return loc
-        return (
-            parse_location(chunks[0], known_country=known)
-            if chunks
-            else parse_location(COUNTRY_NAMES[known])
-        )
-    return parse_location(chunks[0]) if chunks else Location()

@@ -71,7 +71,7 @@ from workday_collector.ops import (
     network_identity,
     resolve_ips,
 )
-from workday_collector.providers import Scope, html_to_markdown
+from workday_collector.providers import html_to_markdown
 from workday_collector.seen import SeenStore, load_catalog, save_catalog
 from workday_collector.simplify import SimplifyListing, fetch_simplify, gap_fill_jobs
 from workday_collector.stapply import StapplyUnavailableError, collect_stapply_jobs
@@ -223,7 +223,7 @@ def _append_boards_to_registry(boards_path: Path, new_boards: list[Board]) -> No
 
 
 def load_workday_boards(
-    boards_path: Path, *, scope: Scope, stages: dict[str, float]
+    boards_path: Path, *, stages: dict[str, float]
 ) -> tuple[list[Board], list[SimplifyListing], dict[str, Any]]:
     """Registry boards plus boards discovered from SimplifyJobs and Stapply."""
     workday_boards = [b for b in load_boards(boards_path) if b.provider == "workday"]
@@ -236,7 +236,7 @@ def load_workday_boards(
 
     started = time.monotonic()
     try:
-        simplify = fetch_simplify(scope)
+        simplify = fetch_simplify()
     except (requests.RequestException, *PAYLOAD_ERRORS) as error:
         message = f"{type(error).__name__}: {error}"[:500]
         log(f"SimplifyJobs discovery skipped: {message}", "WARN")
@@ -260,7 +260,7 @@ def load_workday_boards(
 
     started = time.monotonic()
     try:
-        stapply = collect_stapply_jobs(scope)
+        stapply = collect_stapply_jobs()
     except StapplyUnavailableError as error:
         message = " ".join(str(error).split())[:500]
         log(f"Stapply discovery skipped: {message[:300]}", "WARN")
@@ -379,7 +379,7 @@ def fill_simplify_workday_gaps(
                     "source": "simplify",
                     "source_fingerprint": shipped.source_fingerprint,
                     "listing": (
-                        {**vars(listing), "countries": sorted(listing.countries)}
+                        {**vars(listing), "location": listing.location.model_dump()}
                         if listing
                         else None
                     ),
@@ -443,7 +443,6 @@ def run_workday_collection(
     started_at = datetime.now(UTC)
     started_mono = time.monotonic()
     stages: dict[str, float] = {}
-    scope = Scope()
     resources = ResourceSampler()
     identity = network_identity()
     backoff_path = state_dir / "backoff.json"
@@ -511,7 +510,7 @@ def run_workday_collection(
         )
 
         boards, listings, discovery = load_workday_boards(
-            DEFAULT_BOARDS_PATH, scope=scope, stages=stages
+            DEFAULT_BOARDS_PATH, stages=stages
         )
         pod_counts = Counter(host_key(board) for board in boards)
         log(
@@ -539,7 +538,6 @@ def run_workday_collection(
             started = time.monotonic()
             collected = collect_ats_jobs(
                 boards,
-                scope=scope,
                 session_factory=factory,
                 sleep=sleep,
                 progress=log,
