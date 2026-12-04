@@ -156,6 +156,9 @@ class HttpMetrics:
                 if metrics.requests
                 else None,
                 "rps_recent": round(len(recent) / window, 3),
+                "rate_limited": metrics.status.get("429", 0),
+                "cloudflare_challenges": metrics.kinds.get("cf_challenge", 0)
+                + metrics.kinds.get("cf_block", 0),
                 "cloudflare_colos": dict(metrics.cf_colos.most_common(5)),
                 "sample_host": metrics.sample_host,
             }

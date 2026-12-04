@@ -1,3 +1,46 @@
+# Intern Ingestion Pipeline
+
+US/Canada CS internship collectors that feed the WeCanFindIntern job feed:
+
+- **`workday_collector/`**: Workday, run once a day by cron on the CSC server
+  (Workday throttles GitHub-hosted runners). Described below.
+- **`cloud/`**: Indeed, LinkedIn, Greenhouse, Lever, Ashby, Stapply and SimplifyJobs,
+  run by GitHub Actions (`.github/workflows/cloud-jobs.yml`). It downloads the
+  Workday packages from CSC, merges every source, persists to Supabase and publishes
+  the R2 feed and ops page. See [cloud/README.md](cloud/README.md).
+- **`ingestion_domain/`**: the job contracts `cloud/` shares with the WeCanFindIntern
+  app (`NormalizedJob`, `Location`, canonical jobs, classification, salary, recruiting
+  term, feed format). It is a copy of the app's `wecanfindintern.domain` modules:
+  change both when the feed or the Supabase schema changes.
+
+More: [docs/job-ingestion.md](docs/job-ingestion.md),
+[docs/JOBSPY_INTEGRATION.md](docs/JOBSPY_INTEGRATION.md),
+open issues in [docs/FINDING.md](docs/FINDING.md).
+
+## GitHub Actions
+
+| Workflow | When | What |
+|---|---|---|
+| `cloud-jobs.yml` (Public job feed) | 08:17 and 20:17 UTC, manual | Every non-Workday source, Workday package fetch, merge, publish, `workday-ack` |
+| `ops-dashboard.yml` | push to `master` touching the dashboard | Uploads `ops/index.html` to R2 |
+| `tests.yml` | push to `master`, pull requests | `ruff check .` and `pytest` |
+
+Repository secrets: `SUPABASE_DATABASE_URL`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,
+`CSC_SSH_HOST`, `CSC_SSH_USER`, `CSC_SSH_KEY`, `CSC_KNOWN_HOSTS`. Repository variables:
+`R2_ENDPOINT_URL`, `R2_BUCKET`. Optional environment override: `CSC_WORKDAY_DIR`
+(default `~/intern-ingestion-pipeline/data/workday`).
+
+Hand-off from CSC: `fetch-workday` downloads every `packages/<run_id>.jobs.jsonl.gz`
+listed in `packages/index.jsonl` with a `run_id` newer than
+`data/workday/published_run_id.txt`; `workday-ack` writes that file only after
+`publish` succeeded.
+
+```bash
+python -m pip install -e ".[cloud]" pytest ruff
+ruff check .
+python -m pytest -q
+```
+
 # Workday Collector
 
 Workday CS internship / co-op collector, run once a day by cron on the CSC server.
@@ -28,6 +71,8 @@ postings whose Workday job ID it has not seen, and ships **only those new jobs**
 │   ├── simplify.py             # SimplifyJobs board discovery and gap fill
 │   ├── stapply.py              # Stapply board discovery
 │   └── domain/                 # NormalizedJob, location, text normalization
+├── cloud/                      # GitHub Actions collector (see cloud/README.md)
+├── ingestion_domain/           # Contracts shared with the WeCanFindIntern app
 └── tests/
 ```
 
@@ -43,10 +88,7 @@ python -m workday_collector --out-dir data/workday --full   # new baseline: ship
 | `--out-dir` | `data/workday` | Output root |
 | `--log-file` | `<out-dir>/logs/<run_id>.log` | Opened in append mode, never truncated |
 | `--full` | off | Fetch and ship every in-scope posting and write a new baseline |
-| `--max-rps` | `2.0` (env `WORKDAY_MAX_RPS`) | Global request ceiling for **all** pods together |
-| `--pod-min-interval` | `1.0` | Minimum seconds between two requests to one pod (jittered) |
-| `--max-concurrent-pods` | `4` | Pods polled at the same time |
-| `--deadline-minutes` | `300` | Stop polling after this; remaining boards are skipped (`deadline`) |
+| `--deadline-minutes` | `600` | Stop polling after this; remaining boards are skipped (`deadline`) |
 | `--retention-days` | `183` | Delete `logs/`, `history/`, `packages/`, `raw/` files older than this |
 | `--ignore-backoff` | off | Run even if earlier throttled runs set a backoff window |
 
@@ -77,22 +119,27 @@ python -m workday_collector --out-dir data/workday --full   # new baseline: ship
 
 ## Rate limiting and give-up rules
 
-Workday sits behind Cloudflare, which throttles per client IP across every tenant and
-pod, so pacing is global, not per pod.
+Cloudflare throttles Workday pods differently (wd12 and wd3 saw 15 % and 74 % 429s in
+the same run), so each pod paces itself; a fixed total ceiling caps the process.
 
-1. **Plain 429**: the request is retried up to **10 times** (Retry-After wins, else
-   15/30/60/90/120/180/240/300/300/300 s with jitter); every 429 halves the global rate,
-   which recovers slowly after successes.
-2. **Pod breaker**: a request still throttled after 10 retries pauses its pod for 15 min
-   and its board is retried once at the end of the pod's queue; the second time, the
-   pod's remaining boards are skipped. A `Retry-After` over 10 min skips the pod at once.
+1. **Per-pod rate**: 16 pods run at once, each starting at 4 req/s. Every 429 or
+   Cloudflare challenge halves that pod's rate (floor 0.05 req/s); every success adds
+   0.2 req/s back. Other pods are not slowed. All pods together stay under 64 req/s.
+   These values are constants in `throttle.py` / `collector.py`, not CLI options.
+2. **Plain 429**: the request is retried up to **10 times** (Retry-After wins, else
+   15/30/60/90/120/180/240/300/300/300 s with jitter). Still throttled after that: the
+   pod pauses 15 min and the board is retried once at the end of the pod's queue; the
+   second time, the pod's remaining boards are skipped. A `Retry-After` over 10 min
+   skips the pod at once.
 3. **Cloudflare challenge / block** (`cf-mitigated: challenge`, "Just a moment", error
-   1015/1020): retried after a long pause (60/120/300/600/900 s). The **10th** in a run
-   aborts the whole run.
-4. **Across runs**: a run aborted by Cloudflare, or with ≥25 % of its boards skipped for
-   429s, counts as throttled out (`state/backoff.json`). Throttled runs in a row:
-   1st → the next run starts at 1/2 rate; 2nd → 1/4 rate and `needs_attention: true`;
-   3rd and later → 1/8 rate (0.25 req/s) and the next daily run is skipped (24 h from
+   1015/1020): retried after 5/10/15/20/30 s. A board with **20** challenges is skipped
+   (`skipped_cloudflare`).
+4. **Pod skip**: **20** 429s / challenges **in a row** on one pod, with no success in
+   between, skip that pod's remaining boards for this run (`skipped_cloudflare` or
+   `skipped_rate_limited`). Other pods carry on.
+5. **Across runs**: a run with ≥25 % of its boards skipped for 429s or challenges, counts as throttled out (`state/backoff.json`). Throttled runs in a row:
+   1st → the next run's pods start at 1/2 rate; 2nd → 1/4 rate and `needs_attention: true`;
+   3rd and later → 1/8 rate (0.125 req/s per pod) and the next daily run is skipped (24 h from
    the end of the run, never longer), so the collector still runs at least every other
    day. A run that is not throttled out resets everything. `needs_attention` is in
    `result.json`, `history/runs.jsonl` and logged as `NEEDS ATTENTION` (ERROR).
@@ -111,6 +158,7 @@ pod, so pacing is global, not per pod.
 | `history/<run_id>.result.json`, `history/<run_id>.boards.jsonl.gz` | Full result (for a crash: error, traceback, stages reached); one record per board (pod, status, seconds, requests, candidates, new, known, details failed + first errors, error) | 6 months |
 | `history/<run_id>.http_events.jsonl.gz` | Every abnormal HTTP response or network error: pod, method, URL, attempt, status, kind, error, latency, response headers (`cf-ray`, `cf-mitigated`, `retry-after`, `server`, …), body excerpt, action taken (`retry` / `defer_board_pause_pod` / `abandon_pod` / `abort_run` / `fail_request`), wait, global rate, pod state | 6 months |
 | `state/` | `seen.json.gz`, `catalog.jsonl.gz`, `backoff.json` | rewritten |
+| `published_run_id.txt` | Newest package `run_id` the GitHub Actions publish has ingested (written by `workday-ack`, never by the collector) | rewritten |
 
 `result.json` (`schema_version: 2`): `run_id`, `status` (`ok`; `partial` = some boards
 skipped, run stopped by the deadline, or ≥10 % of boards failed; `aborted` = Cloudflare

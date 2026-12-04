@@ -28,6 +28,7 @@ from workday_collector.relevance import INTERN_TITLE, title_kind
 from workday_collector.seen import posting_id
 from workday_collector.throttle import (
     BoardFetchError,
+    CloudflareChallengeError,
     PodAbandonedError,
     RateLimitedError,
     RunAbortedError,
@@ -248,7 +249,12 @@ def fetch_workday(
             continue
         try:
             detail = get(f"{api}{path}")
-        except (RateLimitedError, PodAbandonedError, RunAbortedError):
+        except (
+            CloudflareChallengeError,
+            RateLimitedError,
+            PodAbandonedError,
+            RunAbortedError,
+        ):
             raise
         except BoardFetchError as exc:
             failed += 1

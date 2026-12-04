@@ -28,13 +28,15 @@ from workday_collector.ops import HttpMetrics, latency_summary
 from workday_collector.providers import fetch_workday
 from workday_collector.seen import SeenStore, posting_id
 from workday_collector.throttle import (
-    CLOUDFLARE_CHALLENGE_ABORT,
+    CLOUDFLARE_BOARD_MAX_CHALLENGES,
+    POD_SKIP_CONSECUTIVE_THROTTLED,
     RATE_LIMIT_MAX_RETRIES,
+    CloudflareChallengeError,
     GlobalLimiter,
     PodAbandonedError,
     PodBreaker,
+    PodLimiter,
     RateLimitedError,
-    RunAbortedError,
     RunGuard,
     classify_response,
 )
@@ -115,7 +117,7 @@ def make_client(
         limiter=GlobalLimiter(100.0, clock=clock),
         guard=guard or RunGuard(clock=clock, sleep=clock.sleep),
         metrics=HttpMetrics(clock),
-        min_interval=0.0,
+        pod_limiter=PodLimiter(100.0, clock=clock),
         clock=clock,
         log=lambda *_a, **_k: None,
         events=events,
@@ -163,7 +165,7 @@ def test_429_then_success_returns_payload_and_backs_off() -> None:
     t0 = clock.now
     assert client("https://acme.wd1.myworkdayjobs.com/x", json={}) == {"ok": 1}
     assert clock.now - t0 >= 13  # first rung of the ladder (15 s, jittered)
-    assert client.limiter.decreases == 1
+    assert client.pod_limiter.decreases == 1
 
 
 def test_long_retry_after_abandons_pod() -> None:
@@ -175,15 +177,45 @@ def test_long_retry_after_abandons_pod() -> None:
     assert session.calls == 1
 
 
-def test_challenges_are_retried_and_the_tenth_aborts_the_run() -> None:
+def test_twenty_challenges_in_a_row_abandon_the_pod() -> None:
     clock = FakeClock()
     guard = RunGuard(clock=clock, sleep=clock.sleep)
     session = ScriptedSession([], default=challenge())
     client = make_client(session, clock, guard=guard)
-    with pytest.raises(RunAbortedError):
+    with pytest.raises(PodAbandonedError) as info:
         client("https://acme.wd1.myworkdayjobs.com/x")
-    assert session.calls == CLOUDFLARE_CHALLENGE_ABORT == 10
-    assert guard.aborted and guard.reason == "cloudflare"
+    assert info.value.cloudflare
+    assert session.calls == POD_SKIP_CONSECUTIVE_THROTTLED == 20
+    assert not guard.aborted and guard.cf_challenges == 20
+    with pytest.raises(PodAbandonedError):  # the pod's next request is refused
+        client("https://acme.wd1.myworkdayjobs.com/y")
+    assert session.calls == 20
+
+
+def test_board_skipped_after_twenty_challenges_with_successes_between() -> None:
+    clock = FakeClock()
+    script = [
+        r
+        for _ in range(CLOUDFLARE_BOARD_MAX_CHALLENGES)
+        for r in (challenge(), Resp(200, {}))
+    ]
+    session = ScriptedSession(script)
+    client = make_client(session, clock)
+    with pytest.raises(CloudflareChallengeError):
+        for _ in range(CLOUDFLARE_BOARD_MAX_CHALLENGES):
+            client("https://acme.wd1.myworkdayjobs.com/x")
+    assert client.breaker.state != "abandoned"
+
+
+def test_success_resets_the_consecutive_count() -> None:
+    clock = FakeClock()
+    script = [*[challenge()] * 19, Resp(200, {"ok": 1})] * 2
+    client = make_client(ScriptedSession(script), clock)
+    assert client("https://acme.wd1.myworkdayjobs.com/x") == {"ok": 1}
+    client.reset_board()  # next board: isolate the pod rule from the board rule
+    assert client("https://acme.wd1.myworkdayjobs.com/x") == {"ok": 1}
+    assert client.breaker.max_consecutive_429 == 19
+    assert client.breaker.state == "healthy"
 
 
 def test_challenge_then_success_recovers() -> None:
@@ -203,13 +235,31 @@ def test_pod_breaker_abandons_on_second_exhaustion() -> None:
     assert breaker.state == "abandoned"
 
 
-def test_limiter_halves_on_throttle_and_recovers() -> None:
-    limiter = GlobalLimiter(2.0, clock=FakeClock())
-    limiter.on_throttle()
-    assert limiter.rps == pytest.approx(1.0)
-    for _ in range(25 * 10):
+def test_pod_limiter_halves_on_throttle_and_recovers_per_success() -> None:
+    limiter = PodLimiter(1.0, clock=FakeClock())
+    for _ in range(10):
+        limiter.on_throttle()
+    assert limiter.rps == pytest.approx(0.05)  # floor
+    for _ in range(19):
         limiter.on_success()
-    assert limiter.rps == pytest.approx(2.0)
+    assert limiter.rps == pytest.approx(1.0)
+    assert limiter.snapshot()["lowest_rps"] == pytest.approx(0.05)
+
+
+def test_pods_slow_down_independently() -> None:
+    clock = FakeClock()
+    slow = make_client(ScriptedSession([challenge(), Resp(200, {})]), clock)
+    fast = make_client(ScriptedSession([Resp(200, {})]), clock)
+    slow("https://a.wd3.myworkdayjobs.com/x")
+    fast("https://b.wd1.myworkdayjobs.com/x")
+    assert slow.pod_limiter.decreases == 1 and fast.pod_limiter.decreases == 0
+
+
+def test_global_limiter_is_a_fixed_ceiling() -> None:
+    clock = FakeClock()
+    limiter = GlobalLimiter(2.0, clock=clock, rng=__import__("random").Random(1))
+    waits = [limiter.reserve() for _ in range(5)]
+    assert waits[0] == 0 and waits[-1] > 1.0
 
 
 # --------------------------------------------------------------------------- collector
@@ -222,7 +272,7 @@ def _boards(n: int, pod: str = "wd1") -> list[Board]:
     ]
 
 
-def test_collect_aborts_after_ten_challenges_and_skips_rest() -> None:
+def test_collect_skips_pod_after_twenty_challenges_in_a_row() -> None:
     clock = FakeClock()
     sessions: list[ScriptedSession] = []
 
@@ -231,17 +281,19 @@ def test_collect_aborts_after_ten_challenges_and_skips_rest() -> None:
         return sessions[-1]
 
     result = collect_ats_jobs(
-        _boards(20, "wd1") + _boards(20, "wd5"),
+        [*_boards(3, "wd3"), *_boards(1, "wd1")],
         session_factory=factory,
         sleep=clock.sleep,
         clock=clock,
         rotation_seed=1,
-        config=CollectorConfig(max_rps=100, pod_min_interval=0, max_concurrent_pods=1),
+        config=CollectorConfig(max_rps=100, pod_max_rps=100, max_concurrent_pods=1),
     )
-    assert result.aborted == "cloudflare"
-    assert sum(s.calls for s in sessions) == CLOUDFLARE_CHALLENGE_ABORT
-    assert result.stats["boards_skipped_cloudflare"] == 40
-    assert len(result.board_records) == 40
+    assert result.aborted is None
+    wd3 = result.pod_stats["workday:wd3.myworkdayjobs.com"]
+    assert wd3["state"] == "abandoned" and wd3["boards_skipped"] == 3
+    assert wd3["http"]["requests"] == POD_SKIP_CONSECUTIVE_THROTTLED
+    assert wd3["http"]["cloudflare_challenges"] == POD_SKIP_CONSECUTIVE_THROTTLED
+    assert result.stats["boards_skipped_cloudflare"] == 4  # wd1 too: all challenges
 
 
 def test_collect_records_per_board_and_pod_metrics() -> None:
@@ -252,13 +304,13 @@ def test_collect_records_per_board_and_pod_metrics() -> None:
         sleep=clock.sleep,
         clock=clock,
         rotation_seed=1,
-        config=CollectorConfig(max_rps=100, pod_min_interval=0),
+        config=CollectorConfig(max_rps=100, pod_max_rps=100),
     )
     assert result.stats["boards_ok"] == 3
     pod = result.pod_stats["workday:wd1.myworkdayjobs.com"]
     assert pod["http"]["requests"] == 6  # "intern" + "co-op" search per board
     assert pod["http"]["status_counts"] == {"200": 6}
-    assert pod["boards_done"] == 3
+    assert pod["boards_polled"] == 3 and pod["pacing"]["decreases"] == 0
     assert all(r["requests"] == 2 and r["status"] == "ok" for r in result.board_records)
     assert result.http["latency_seconds"]["count"] == 6
 
@@ -279,7 +331,7 @@ def test_deadline_skips_remaining_boards() -> None:
         clock=clock,
         rotation_seed=1,
         guard=guard,
-        config=CollectorConfig(max_rps=100, pod_min_interval=0),
+        config=CollectorConfig(max_rps=100, pod_max_rps=100),
     )
     assert result.aborted == "deadline"
     assert result.stats["boards_skipped_deadline"] >= 4

@@ -29,17 +29,20 @@ from workday_collector.ops import HttpMetrics, ResourceSampler, human_bytes
 from workday_collector.providers import BoardResult, fetch_workday
 from workday_collector.throttle import (
     CLOUDFLARE_BACKOFF_SECONDS,
-    CLOUDFLARE_CHALLENGE_ABORT,
+    CLOUDFLARE_BOARD_MAX_CHALLENGES,
     DEFAULT_MAX_RPS,
-    POD_MIN_INTERVAL_SECONDS,
+    POD_MAX_RPS,
+    POD_SKIP_CONSECUTIVE_THROTTLED,
     RATE_LIMIT_BACKOFF_SECONDS,
     RATE_LIMIT_MAX_RETRIES,
     RETRY_AFTER_GIVE_UP_SECONDS,
     TRANSIENT_BACKOFF_SECONDS,
     BoardFetchError,
+    CloudflareChallengeError,
     GlobalLimiter,
     PodAbandonedError,
     PodBreaker,
+    PodLimiter,
     RateLimitedError,
     RunAbortedError,
     RunGuard,
@@ -56,7 +59,7 @@ USER_AGENT = os.getenv(
     "WORKDAY_COLLECTOR_USER_AGENT",
     "WeCanFindIntern-job-collector/1.0 (+public job boards)",
 )
-DEFAULT_MAX_CONCURRENT_PODS = 4
+DEFAULT_MAX_CONCURRENT_PODS = 16
 # An unexpected payload shape fails one board instead of the whole pod.
 PAYLOAD_ERRORS: tuple[type[Exception], ...] = (
     ValueError,
@@ -100,9 +103,9 @@ def default_session_factory() -> Any:
 
 @dataclass
 class CollectorConfig:
-    max_rps: float = DEFAULT_MAX_RPS
-    initial_rps: float | None = None
-    pod_min_interval: float = POD_MIN_INTERVAL_SECONDS
+    max_rps: float = DEFAULT_MAX_RPS  # fixed ceiling for the whole process
+    pod_max_rps: float = POD_MAX_RPS
+    pod_initial_rps: float | None = None  # lowered after throttled runs
     max_concurrent_pods: int = DEFAULT_MAX_CONCURRENT_PODS
     progress_every: float = 60.0
     ops_every: float = 300.0
@@ -150,7 +153,7 @@ class HttpClient:
         guard: RunGuard,
         metrics: HttpMetrics,
         breaker: PodBreaker | None = None,
-        min_interval: float = POD_MIN_INTERVAL_SECONDS,
+        pod_limiter: PodLimiter | None = None,
         clock: Callable[[], float] = time.monotonic,
         stats: Counter[str] | None = None,
         stats_lock: threading.Lock | None = None,
@@ -165,14 +168,17 @@ class HttpClient:
         self.guard = guard
         self.metrics = metrics
         self.breaker = breaker or PodBreaker()
-        self.min_interval = min_interval
+        self.pod_limiter = pod_limiter or PodLimiter(clock=clock)
         self.clock = clock
         self.stats = stats if stats is not None else Counter()
         self.stats_lock = stats_lock or threading.Lock()
         self.log = log
         self.rng = rng or random.Random()
-        self._last = -1e9
         self.requests = 0
+        self.board_challenges = 0
+
+    def reset_board(self) -> None:
+        self.board_challenges = 0
 
     def _bump(self, key: str) -> None:
         with self.stats_lock:
@@ -189,7 +195,8 @@ class HttpClient:
                 **ctx,
                 "action": action,
                 "wait_s": round(wait, 1) if wait is not None else None,
-                "global_rps": round(self.limiter.rps, 3),
+                "pod_rps": round(self.pod_limiter.rps, 3),
+                "pod_consecutive_throttled": self.breaker.consecutive_429,
                 "pod_state": self.breaker.state,
             }
         )
@@ -208,14 +215,9 @@ class HttpClient:
                 self.guard.pause(wait)
             breaker.state = "throttled"
         self.guard.check()
-        gap = (
-            self._last + self.min_interval * _jitter(self.rng, 0.7, 1.5) - self.clock()
-        )
-        if gap > 0:
-            self.guard.pause(gap)
+        self.guard.pause(self.pod_limiter.reserve())
         self.guard.pause(self.limiter.reserve())
         self.guard.check()
-        self._last = self.clock()
 
     def __call__(
         self, url: str, params: dict[str, Any] | None = None, json: Any = None
@@ -308,9 +310,26 @@ class HttpClient:
             }
 
             if kind in {"cf_challenge", "cf_block", "rate_limited"}:
-                self.limiter.on_throttle()
+                self.pod_limiter.on_throttle()
                 self.breaker.on_throttle()
                 retry_after = parse_retry_after(headers.get("Retry-After"))
+                if self.breaker.state == "abandoned":
+                    self._bump(
+                        "rate_limited"
+                        if kind == "rate_limited"
+                        else "cloudflare_challenges"
+                    )
+                    self._event(ctx, action="abandon_pod")
+                    self.log(
+                        f"{self.pod}: {POD_SKIP_CONSECUTIVE_THROTTLED} 429s / challenges in a "
+                        f"row (last: {kind}, HTTP {status}, cf-ray={headers.get('cf-ray', '-')}) "
+                        f"on {url}; skipping the pod's remaining boards",
+                        "WARN",
+                    )
+                    raise PodAbandonedError(
+                        f"{POD_SKIP_CONSECUTIVE_THROTTLED} consecutive 429s / challenges",
+                        cloudflare=kind != "rate_limited",
+                    )
                 if kind == "rate_limited":
                     self._bump("rate_limited")
                     ladder = RATE_LIMIT_BACKOFF_SECONDS
@@ -319,71 +338,93 @@ class HttpClient:
                         if retry_after is not None
                         else ladder[min(throttled, len(ladder) - 1)]
                     )
-                else:
-                    self._bump("cloudflare_challenges")
-                    ladder = CLOUDFLARE_BACKOFF_SECONDS
-                    cooldown = max(
-                        retry_after or 0, ladder[min(challenges - 1, len(ladder) - 1)]
-                    )
-                if challenges >= CLOUDFLARE_CHALLENGE_ABORT and kind != "rate_limited":
-                    self._event(ctx, action="abort_run")
-                    self.log(
-                        f"{self.pod}: Cloudflare {kind} #{challenges}/"
-                        f"{CLOUDFLARE_CHALLENGE_ABORT} (HTTP {status}, cf-ray="
-                        f"{headers.get('cf-ray', '-')}) on {url}; aborting the run",
-                        "ERROR",
-                    )
-                    self.guard.check()
-                if (
-                    retry_after is not None
-                    and retry_after > RETRY_AFTER_GIVE_UP_SECONDS
-                ):
-                    self.breaker.abandon()
-                    self._event(ctx, action="abandon_pod")
-                    self.log(
-                        f"{self.pod}: HTTP {status} with Retry-After={retry_after:.0f}s on "
-                        f"{url}; giving up on this pod for this run",
-                        "WARN",
-                    )
-                    raise PodAbandonedError(
-                        f"HTTP {status} Retry-After {retry_after:.0f}s"
-                    )
-                if throttled >= RATE_LIMIT_MAX_RETRIES:
-                    self.breaker.on_exhausted(self.clock())
-                    abandoned = self.breaker.state == "abandoned"
-                    self._event(
-                        ctx,
-                        action="abandon_pod" if abandoned else "defer_board_pause_pod",
-                    )
-                    self.log(
-                        f"{self.pod}: HTTP {status} still after {RATE_LIMIT_MAX_RETRIES} "
-                        f"retries on {url}; "
-                        + (
-                            "abandoning the pod's remaining boards"
+                    if (
+                        retry_after is not None
+                        and retry_after > RETRY_AFTER_GIVE_UP_SECONDS
+                    ):
+                        self.breaker.abandon()
+                        self._event(ctx, action="abandon_pod")
+                        self.log(
+                            f"{self.pod}: HTTP {status} with Retry-After={retry_after:.0f}s on "
+                            f"{url}; giving up on this pod for this run",
+                            "WARN",
+                        )
+                        raise PodAbandonedError(
+                            f"HTTP {status} Retry-After {retry_after:.0f}s"
+                        )
+                    if throttled >= RATE_LIMIT_MAX_RETRIES:
+                        self.breaker.on_exhausted(self.clock())
+                        abandoned = self.breaker.state == "abandoned"
+                        self._event(
+                            ctx,
+                            action="abandon_pod"
                             if abandoned
-                            else "deferring the board, pausing the pod "
-                            f"(trip {self.breaker.trips})"
-                        ),
+                            else "defer_board_pause_pod",
+                        )
+                        self.log(
+                            f"{self.pod}: HTTP {status} still after {RATE_LIMIT_MAX_RETRIES} "
+                            f"retries on {url}; "
+                            + (
+                                "abandoning the pod's remaining boards"
+                                if abandoned
+                                else "deferring the board, pausing the pod "
+                                f"(trip {self.breaker.trips})"
+                            ),
+                            "WARN",
+                        )
+                        if abandoned:
+                            raise PodAbandonedError(
+                                "pod breaker exhausted (repeated 429s)"
+                            )
+                        raise RateLimitedError(
+                            f"HTTP {status} after {throttled + 1} attempts"
+                        )
+                    throttled += 1
+                    wait = cooldown * _jitter(self.rng, 0.9, 1.3)
+                    if retry_after is not None:
+                        # Never come back before the server said we may; jitter only adds.
+                        wait = max(wait, retry_after * _jitter(self.rng, 1.0, 1.2))
+                    self._event(ctx, wait, "retry")
+                    self.log(
+                        f"{self.pod}: HTTP 429 (HTTP {status}) retry "
+                        f"{throttled}/{RATE_LIMIT_MAX_RETRIES} in {wait:.0f}s"
+                        f" | Retry-After={headers.get('Retry-After', '-')} "
+                        f"cf-ray={headers.get('cf-ray', '-')} pod_rps={self.pod_limiter.rps:.2f} | {url}",
                         "WARN",
                     )
-                    if abandoned:
-                        raise PodAbandonedError("pod breaker exhausted (repeated 429s)")
-                    raise RateLimitedError(
-                        f"HTTP {status} after {throttled + 1} attempts"
+                    self.guard.pause(wait)
+                    continue
+
+                self._bump("cloudflare_challenges")
+                self.board_challenges += 1
+                if self.board_challenges >= CLOUDFLARE_BOARD_MAX_CHALLENGES:
+                    self._event(ctx, action="skip_board")
+                    self.log(
+                        f"{self.pod}: Cloudflare {kind} "
+                        f"{self.board_challenges}/{CLOUDFLARE_BOARD_MAX_CHALLENGES} "
+                        f"(HTTP {status}, cf-ray={headers.get('cf-ray', '-')}) on {url}; "
+                        "skipping this board",
+                        "WARN",
                     )
-                throttled += 1
+                    raise CloudflareChallengeError(
+                        f"Cloudflare {kind} {self.board_challenges}/"
+                        f"{CLOUDFLARE_BOARD_MAX_CHALLENGES} (HTTP {status})"
+                    )
+                ladder = CLOUDFLARE_BACKOFF_SECONDS
+                cooldown = max(
+                    retry_after or 0,
+                    ladder[min(self.board_challenges - 1, len(ladder) - 1)],
+                )
                 wait = cooldown * _jitter(self.rng, 0.9, 1.3)
                 if retry_after is not None:
-                    # Never come back before the server said we may; jitter only adds.
                     wait = max(wait, retry_after * _jitter(self.rng, 1.0, 1.2))
                 self._event(ctx, wait, "retry")
                 self.log(
-                    f"{self.pod}: {'HTTP 429' if kind == 'rate_limited' else 'Cloudflare ' + kind}"
-                    f" (HTTP {status}) retry {throttled}/{RATE_LIMIT_MAX_RETRIES} in {wait:.0f}s"
-                    f" | challenges {challenges}/{CLOUDFLARE_CHALLENGE_ABORT}"
-                    f" | Retry-After={headers.get('Retry-After', '-')} "
-                    f"cf-ray={headers.get('cf-ray', '-')} rps={self.limiter.rps:.2f} | {url}",
-                    "WARN" if kind == "rate_limited" else "ERROR",
+                    f"{self.pod}: Cloudflare {kind} (HTTP {status}) board retry "
+                    f"{self.board_challenges}/{CLOUDFLARE_BOARD_MAX_CHALLENGES} in {wait:.0f}s"
+                    f" | run_cf={challenges} Retry-After={headers.get('Retry-After', '-')} "
+                    f"cf-ray={headers.get('cf-ray', '-')} pod_rps={self.pod_limiter.rps:.2f} | {url}",
+                    "WARN",
                 )
                 self.guard.pause(wait)
                 continue
@@ -401,7 +442,7 @@ class HttpClient:
                 transient += 1
                 continue
 
-            self.limiter.on_success()
+            self.pod_limiter.on_success()
             self.breaker.on_success()
             if kind == "missing":
                 return None
@@ -453,9 +494,7 @@ def collect_ats_jobs(
         config.progress_every = progress_every
     session_factory = session_factory or default_session_factory
     guard = guard or RunGuard(clock=clock, sleep=sleep)
-    limiter = limiter or GlobalLimiter(
-        config.max_rps, initial_rps=config.initial_rps, clock=clock
-    )
+    limiter = limiter or GlobalLimiter(config.max_rps, clock=clock)
     metrics = metrics or HttpMetrics(clock)
     emit = progress or (lambda *_args, **_kw: None)
 
@@ -475,6 +514,12 @@ def collect_ats_jobs(
     totals = {key: len(queue) for key, queue in queues.items()}
     done: Counter[str] = Counter()
     breakers = {key: PodBreaker() for key in queues}
+    pod_limiters = {
+        key: PodLimiter(
+            config.pod_max_rps, initial_rps=config.pod_initial_rps, clock=clock
+        )
+        for key in queues
+    }
     pod_state = {key: "queued" for key in queues}
     pod_stats: dict[str, dict[str, Any]] = {
         key: {
@@ -502,8 +547,9 @@ def collect_ats_jobs(
         return (
             f"  {key.split(':')[-1]}: {done[key]}/{totals[key]} boards, state={state}, "
             f"in_flight={snap.get('in_flight', 0)}, req={snap.get('requests', 0)}, "
-            f"rps_5m={snap.get('rps_recent', 0)}, "
-            f"429={snap.get('status_counts', {}).get('429', 0)}, "
+            f"rps_5m={snap.get('rps_recent', 0)}, pod_rps={pod_limiters[key].rps:.2f}, "
+            f"429={snap.get('status_counts', {}).get('429', 0)} "
+            f"(in a row {breakers[key].consecutive_429}), "
             f"p50={latency.get('p50', '-')}s p95={latency.get('p95', '-')}s, "
             f"timeouts={snap.get('timeouts', 0)}"
         )
@@ -533,7 +579,8 @@ def collect_ats_jobs(
                 f"failed={stats['boards_failed']}, skipped={stats['boards_skipped']}), "
                 f"{len(found)} jobs | http req={http['requests']} "
                 f"429={http['rate_limited']} cf={http['cloudflare_challenges']} "
-                f"timeouts={http['timeouts']} rps={limiter.rps:.2f}"
+                f"timeouts={http['timeouts']} pods_running="
+                f"{sum(state == 'running' for state in pod_state.values())}"
                 + (f"; unfinished hosts: {hosts}" if hosts else "")
             )
         if force or now - last_ops >= config.ops_every:
@@ -656,7 +703,7 @@ def collect_ats_jobs(
             guard=guard,
             metrics=metrics,
             breaker=breakers[key],
-            min_interval=config.pod_min_interval if key.startswith("workday:") else 0.0,
+            pod_limiter=pod_limiters[key],
             clock=clock,
             stats=result.stats,
             stats_lock=lock,
@@ -667,6 +714,7 @@ def collect_ats_jobs(
         deferred: deque[Board] = deque()
         retried: set[Board] = set()
         abandoned_reason: str | None = None
+        abandoned_status = "skipped_rate_limited"
         try:
             while True:
                 with lock:
@@ -683,7 +731,7 @@ def collect_ats_jobs(
                     record(board, key, skip_status())
                     continue
                 if abandoned_reason is not None:
-                    record(board, key, "skipped_rate_limited")
+                    record(board, key, abandoned_status)
                     continue
                 before = client.requests
                 board_started = clock()
@@ -693,8 +741,12 @@ def collect_ats_jobs(
                 ) -> dict[str, Any]:
                     return {"elapsed": clock() - t0, "requests": client.requests - n0}
 
+                client.reset_board()
                 try:
                     outcome = fetch_workday(board, client, seen, full=full)
+                except CloudflareChallengeError:
+                    record(board, key, "skipped_cloudflare", **spent())
+                    continue
                 except RateLimitedError as exc:
                     if board in retried:
                         record(board, key, "failed", error=exc, **spent())
@@ -705,7 +757,9 @@ def collect_ats_jobs(
                     continue
                 except PodAbandonedError as exc:
                     abandoned_reason = str(exc)
-                    record(board, key, "skipped_rate_limited", **spent())
+                    if exc.cloudflare:
+                        abandoned_status = "skipped_cloudflare"
+                    record(board, key, abandoned_status, **spent())
                     continue
                 except RunAbortedError:
                     record(board, key, skip_status(), **spent())
@@ -744,14 +798,20 @@ def collect_ats_jobs(
                     pod_state[key] = "done"
                 pod_stats[key]["state"] = pod_state[key]
                 pod_stats[key]["breaker_trips"] = breakers[key].trips
+                pod_stats[key]["max_consecutive_throttled"] = breakers[
+                    key
+                ].max_consecutive_429
+                pod_stats[key]["pacing"] = pod_limiters[key].snapshot()
                 if abandoned_reason:
                     pod_stats[key]["abandon_reason"] = abandoned_reason
 
     workers = sorted(queues.items(), key=lambda item: len(item[1]), reverse=True)
     concurrency = max(1, min(config.max_concurrent_pods, len(workers)))
     emit(
-        f"Pacing: max_rps={limiter.max_rps:.2f} (start {limiter.rps:.2f}), "
-        f"pod_min_interval={config.pod_min_interval:.2f}s, concurrent_pods={concurrency}, "
+        f"Pacing: per pod {config.pod_initial_rps or config.pod_max_rps:.2f} req/s at start "
+        f"(max {config.pod_max_rps:.2f}, halved per 429, skip after "
+        f"{POD_SKIP_CONSECUTIVE_THROTTLED} in a row), total cap {limiter.max_rps:.2f} req/s, "
+        f"concurrent_pods={concurrency}, "
         f"user_agent={USER_AGENT!r}"
     )
     with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="pod") as pool:
@@ -766,7 +826,9 @@ def collect_ats_jobs(
     result.abort_detail = guard.detail
     result.jobs = sorted(found.values(), key=lambda job: job.source_fingerprint)
     for key, stats in pod_stats.items():
-        stats["boards_done"] = done[key]
+        stats["boards_polled"] = (
+            stats["boards_ok"] + stats["boards_missing"] + stats["boards_failed"]
+        )
         stats["http"] = metrics.pod_snapshot(key)
     result.pod_stats = dict(
         sorted(
@@ -777,9 +839,10 @@ def collect_ats_jobs(
     )
     result.http = metrics.totals()
     result.limiter = {
-        "max_rps": round(limiter.max_rps, 3),
-        "final_rps": round(limiter.rps, 3),
-        "decreases": limiter.decreases,
+        "max_rps_total": round(limiter.max_rps, 3),
+        "pod_max_rps": round(config.pod_max_rps, 3),
+        "pod_initial_rps": round(config.pod_initial_rps or config.pod_max_rps, 3),
+        "pod_decreases": sum(p.decreases for p in pod_limiters.values()),
     }
     result.slowest_boards = sorted(
         result.board_records, key=lambda item: item["seconds"], reverse=True
