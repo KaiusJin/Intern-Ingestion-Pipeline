@@ -24,7 +24,7 @@ def configure_log_file(path: Path | None) -> None:
 
 
 def log(message: str, level: str = "INFO") -> None:
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{now_str}] [{level}] {message}"
     with _lock:
         print(line, flush=True)

@@ -6,10 +6,10 @@ import importlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 from workday_collector import DEFAULT_BOARDS_PATH, load_boards
-from workday_collector.domain.location import clean_location_display, parse_location
+from workday_collector.location import format_location_display, parse_location
 from workday_collector.run import main, run_workday_collection
 
 
@@ -24,6 +24,8 @@ def test_all_modules_importable() -> None:
         "workday_collector.run",
         "workday_collector.simplify",
         "workday_collector.stapply",
+        "workday_collector.location",
+        "workday_collector.work_mode",
         "workday_collector.domain.location",
         "workday_collector.domain.normalized_job",
     )
@@ -39,7 +41,7 @@ def test_registry_loads() -> None:
 def test_location_parser_runs() -> None:
     loc = parse_location("Toronto, Ontario, Canada")
     assert loc.country_code == "CA"
-    assert clean_location_display("Remote") == "Remote"
+    assert format_location_display(parse_location("Remote")) == "Remote"
 
 
 def test_cli_help_runs() -> None:
@@ -71,23 +73,25 @@ def test_run_workday_collection_smoke(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
         workday_run,
         "fetch_simplify",
-        lambda _scope: SimpleNamespace(boards=[], listings=[]),
+        lambda: SimpleNamespace(boards=[], listings=[]),
     )
     monkeypatch.setattr(
         workday_run,
         "collect_stapply_jobs",
-        lambda _scope: SimpleNamespace(boards=[]),
+        lambda: SimpleNamespace(boards=[]),
     )
 
     class _Resp:
         status_code = 200
-        headers: dict[str, str] = {}
+        headers: ClassVar[dict[str, str]] = {}
 
         def json(self) -> dict[str, Any]:
             return {"total": 0, "jobPostings": []}
 
     class _Session:
-        def post(self, url: str, params: Any = None, json: Any = None, timeout: int = 30) -> _Resp:
+        def post(
+            self, url: str, params: Any = None, json: Any = None, timeout: int = 30
+        ) -> _Resp:
             return _Resp()
 
         def get(self, url: str, params: Any = None, timeout: int = 30) -> _Resp:
@@ -99,6 +103,8 @@ def test_run_workday_collection_smoke(tmp_path: Path, monkeypatch) -> None:
         session_factory=_Session,
         sleep=lambda _s: None,
     )
-    assert (out_dir / "jobs.jsonl.gz").exists()
+    assert not (out_dir / "jobs.jsonl.gz").exists()
     assert (out_dir / "result.json").exists()
-    assert Path(summary["output_files"]["log"]).exists()
+    assert Path(summary["history"]["log"]).exists()
+    assert (out_dir / summary["package"]["file"]).exists()
+    assert (out_dir / summary["package"]["raw"]["file"]).exists()

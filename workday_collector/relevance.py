@@ -1,15 +1,8 @@
-"""Title filtering and thin location delegation for ATS postings."""
+"""Title filtering for Workday postings. Location scope lives in ``workday_collector.location``."""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
-
-from workday_collector.domain.location import (
-    COUNTRY_NAMES,
-    Location,
-    parse_location,
-)
 
 # Strong signals mark a CS role even next to a business word.
 CS_TITLE = re.compile(
@@ -22,13 +15,13 @@ CS_TITLE = re.compile(
     r"algorithm|compiler|robot\w*|autonom\w*|perception|reinforcement|neural|"
     r"forward deployed|solutions engineer|business intelligence|\bgis\b|automation|"
     r"information (?:technology|systems)|\bit\b",
-    re.I,
+    re.IGNORECASE,
 )
 # Weak signals count unless a non-CS keyword is present.
 WEAK_CS_TITLE = re.compile(
     r"research\w*|scientist|science|technolog\w*|analyst|applied|model\w*|simulation|digital|"
     r"\bphd\b",
-    re.I,
+    re.IGNORECASE,
 )
 NON_CS_TITLE = re.compile(
     r"mechanical|civil|chemical|structural|electrical|hardware|\bfpga\b|\basic\b|analog|"
@@ -37,20 +30,18 @@ NON_CS_TITLE = re.compile(
     r"process engineer|industrial|environmental|nuclear|aerospace engineer|thermal|cryogenic|"
     r"spacecraft|propulsion|avionics|economics|consulting|investment|project manag|"
     r"\bbusiness analyst",
-    re.I,
+    re.IGNORECASE,
 )
 ALWAYS_REJECT_TITLE = re.compile(
     r"recruit|accounting|\blegal\b|\bmba\b|graphic design|investment banking|human resources|"
     r"\bhr\b|paralegal|nurs(?:e|ing)",
-    re.I,
+    re.IGNORECASE,
 )
 INTERN_TITLE = re.compile(
     r"\b(?:intern|interns|internship|co-?op|coop|student|studentship|apprentice\w*|fellows?|"
     r"fellowship|placement|resident|residency|trainee|summer analyst)\b",
-    re.I,
+    re.IGNORECASE,
 )
-
-_SPLIT = re.compile(r"[;|/\n]| or | and |·")
 
 
 def title_kind(title: str, *, intern_hint: bool = False) -> str | None:
@@ -64,40 +55,3 @@ def title_kind(title: str, *, intern_hint: bool = False) -> str | None:
     if intern_hint or INTERN_TITLE.search(title):
         return "internship"
     return None
-
-
-def _chunks(text: str | None) -> list[str]:
-    return [c.strip() for c in _SPLIT.split(text or "") if c.strip()]
-
-
-def countries_in(text: str | None) -> set[str]:
-    """Extract recognized CA/US country codes from a multi-location string."""
-    found: set[str] = set()
-    for chunk in _chunks(text):
-        code = parse_location(chunk).country_code
-        if code in COUNTRY_NAMES:
-            found.add(code)
-    return found
-
-
-def pick_location(candidates: Iterable[str | None], countries: set[str]) -> Location:
-    """Pick and parse one in-scope Location via domain.location."""
-    chunks = [chunk for text in candidates for chunk in _chunks(text)]
-    for chunk in chunks:
-        loc = parse_location(chunk)
-        if loc.normalized == "remote":
-            return loc
-        if loc.country_code in countries:
-            return loc
-    known = next(iter(countries)) if len(countries) == 1 else None
-    if known:
-        for chunk in chunks:
-            loc = parse_location(chunk, known_country=known)
-            if loc.country_code in countries:
-                return loc
-        return (
-            parse_location(chunks[0], known_country=known)
-            if chunks
-            else parse_location(COUNTRY_NAMES[known])
-        )
-    return parse_location(chunks[0]) if chunks else Location()

@@ -11,3 +11,5 @@ config/
 .runtime/
 logs/
 data/raw/*
+
+HANDOFF.md

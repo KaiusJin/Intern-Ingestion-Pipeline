@@ -10,13 +10,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from workday_collector.boards import Board, board_from_url, merge_boards
-from workday_collector.domain.location import parse_location
-from workday_collector.domain.normalized_job import NormalizedJob, build_source_fingerprint
-from workday_collector.providers import Scope
-from workday_collector.relevance import (
-    pick_location,
-    title_kind,
+from workday_collector.domain.normalized_job import (
+    NormalizedJob,
+    build_source_fingerprint,
 )
+from workday_collector.location import Location, parse_places, primary_location
+from workday_collector.relevance import title_kind
 
 LISTINGS = {
     "internships": "https://raw.githubusercontent.com/SimplifyJobs/Summer2026-Internships/dev/.github/scripts/listings.json",
@@ -34,7 +33,7 @@ CS_CATEGORIES = frozenset(
 _POSTING_ID = re.compile(
     r"/jobs?/(\d{5,})|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
     r"|_((?:jr|r|req)[-_]?\d{4,}(?:-\d+)?)\b|/(\d{6,})(?:[/?#]|$)",
-    re.I,
+    re.IGNORECASE,
 )
 _STOP = re.compile(
     r"\b(inc|llc|ltd|corp|corporation|co|company|the|group|technologies|technology|usa|us|na|labs?)\b"
@@ -49,8 +48,8 @@ class SimplifyListing:
     company: str
     title: str
     url: str
-    locations: list[str]
-    countries: set[str]
+    locations: list[str]  # as SimplifyJobs writes them
+    location: Location  # the first US/Canadian or Remote place
     kind: str
     date_posted: int | None
     category: str | None
@@ -88,7 +87,7 @@ def _title_tokens(title: str | None) -> frozenset[str]:
 
 
 def parse_listings(
-    lists: dict[str, list[dict[str, Any]]], scope: Scope
+    lists: dict[str, list[dict[str, Any]]],
 ) -> tuple[list[SimplifyListing], list[Board], Counter[str]]:
     """Active, visible, in-scope listings plus every board their URLs reveal."""
     stats: Counter[str] = Counter()
@@ -115,16 +114,8 @@ def parse_listings(
                 stats["out_of_scope_title"] += 1
                 continue
             locations = [str(loc) for loc in row.get("locations") or []]
-            countries: set[str] = set()
-            is_remote = False
-            for location in locations:
-                parsed = parse_location(location)
-                if parsed.normalized == "remote":
-                    is_remote = True
-                elif parsed.country_code:
-                    countries.add(parsed.country_code)
-            countries &= set(scope.countries)
-            if not countries and not is_remote:
+            location = primary_location(parse_places(locations))
+            if location is None:
                 stats["out_of_scope_location"] += 1
                 continue
             listings.append(
@@ -135,7 +126,7 @@ def parse_listings(
                     title=title,
                     url=url,
                     locations=locations,
-                    countries=countries,
+                    location=location,
                     kind=kind,
                     date_posted=row.get("date_posted"),
                     category=category,
@@ -205,9 +196,8 @@ def gap_fill_jobs(
             direct_url=listing.url,
             title=listing.title,
             company_name=listing.company or None,
-            location=pick_location(listing.locations, listing.countries),
+            location=listing.location,
             date_posted=_posted(listing.date_posted),
-            is_remote=any(parse_location(loc).normalized == "remote" for loc in listing.locations),
             raw={"via": "simplify"},
         )
         jobs[job.source_fingerprint] = job
@@ -215,7 +205,6 @@ def gap_fill_jobs(
 
 
 def fetch_simplify(
-    scope: Scope,
     *,
     get_json: Callable[[str], Any] | None = None,
 ) -> SimplifySnapshot:
@@ -226,6 +215,6 @@ def fetch_simplify(
         session.headers["User-Agent"] = "WeCanFindIntern-job-collector/1.0"
         get_json = lambda url: session.get(url, timeout=60).json()
     lists = {name: get_json(url) for name, url in LISTINGS.items()}
-    listings, boards, stats = parse_listings(lists, scope)
+    listings, boards, stats = parse_listings(lists)
     stats["boards_discovered"] = len(boards)
     return SimplifySnapshot(listings=listings, boards=boards, stats=stats)
