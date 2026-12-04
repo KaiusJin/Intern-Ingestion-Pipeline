@@ -1,45 +1,136 @@
 # Workday Collector
 
-Workday job collector designed to run as a Linux CronJob.
+Workday CS internship / co-op collector, run once a day by cron on the CSC server.
+
+The first run fetches every in-scope posting and keeps that package as the **baseline**.
+Every later run still lists every board, but requests the detail page only for
+postings whose Workday job ID it has not seen, and ships **only those new jobs**.
 
 ## Project Structure
 
 ```text
 .
 ├── config/
-│   └── job_boards.json         # Workday board registry
+│   └── job_boards.json         # Workday board registry (not in git)
 ├── workday_collector/
 │   ├── __main__.py             # `python -m workday_collector` entrypoint
-│   ├── run.py                  # CLI, discovery orchestration, local output
-│   ├── console.py              # Timestamped stdout + local log file
+│   ├── run.py                  # CLI, stages, full/incremental packages, run summary
+│   ├── collector.py            # Per-pod workers, HttpClient (pacing, retries, metrics)
+│   ├── throttle.py             # Global limiter, pod breaker, 429 / Cloudflare give-up rules
+│   ├── seen.py                 # Job IDs already shipped + catalog of shipped jobs
+│   ├── raw.py                  # Raw Workday JSON of every shipped job
+│   ├── ops.py                  # HTTP metrics, CPU/memory/network, network identity
+│   ├── history.py              # Run history, 6-month retention, cross-run backoff
+│   ├── console.py              # Timestamped stdout + local log file (append only)
 │   ├── boards.py               # Board registry & URL parser
-│   ├── collector.py            # Per-pod parallel workers + 429 cooldown
 │   ├── providers.py            # Workday CXS API fetcher
-│   ├── relevance.py            # Intern/co-op + CA/US filter
-│   ├── simplify.py             # SimplifyJobs board discovery
+│   ├── relevance.py            # CS intern/co-op title + CA/US location filter
+│   ├── simplify.py             # SimplifyJobs board discovery and gap fill
 │   ├── stapply.py              # Stapply board discovery
 │   └── domain/                 # NormalizedJob, location, text normalization
 └── tests/
-    └── test_smoke.py
 ```
 
 ## Usage
 
 ```bash
-python -m workday_collector --out-dir data/workday
+python -m workday_collector --out-dir data/workday          # incremental (full on first run)
+python -m workday_collector --out-dir data/workday --full   # new baseline: ship everything
 ```
 
-### Common options
-- `--out-dir PATH`: Output directory for `jobs.jsonl.gz`, `result.json`, and `logs/` (default: `data/workday`).
-- `--log-file PATH`: Optional custom log file path (default: `<out-dir>/logs/YYYY-MM-DD_HH-MM.log`).
+| Option | Default | Meaning |
+|---|---|---|
+| `--out-dir` | `data/workday` | Output root |
+| `--log-file` | `<out-dir>/logs/<run_id>.log` | Opened in append mode, never truncated |
+| `--full` | off | Fetch and ship every in-scope posting and write a new baseline |
+| `--max-rps` | `2.0` (env `WORKDAY_MAX_RPS`) | Global request ceiling for **all** pods together |
+| `--pod-min-interval` | `1.0` | Minimum seconds between two requests to one pod (jittered) |
+| `--max-concurrent-pods` | `4` | Pods polled at the same time |
+| `--deadline-minutes` | `300` | Stop polling after this; remaining boards are skipped (`deadline`) |
+| `--retention-days` | `183` | Delete `logs/`, `history/`, `packages/`, `raw/` files older than this |
+| `--ignore-backoff` | off | Run even if earlier throttled runs set a backoff window |
+
+`WORKDAY_COLLECTOR_USER_AGENT` overrides the User-Agent.
+
+## Incremental collection
+
+- A posting's identity is its Workday requisition ID (path suffix such as `_JR2027176`,
+  else the listing's `bulletFields`, else the path), per board.
+- Only CS internship/co-op titles (`relevance.title_kind`) whose listed location may be
+  CA/US are candidates. Known candidates are skipped without a detail request; new ones
+  are fetched, and recorded in `state/seen.json.gz` whether in scope or not.
+- A posting is recorded in the store only once the board's result is in this run's
+  package. A detail request that fails (5xx, timeout, invalid JSON) is counted in
+  `postings.details_failed` and the posting stays unseen, so the next run tries it again;
+  the rest of the board still ships.
+- SimplifyJobs Workday listings are compared with every job shipped so far
+  (`state/catalog.jsonl.gz`); each uncovered listing is shipped once. If its Workday JD
+  could not be fetched (throttled, aborted, server error), it ships without a JD and is
+  tried again next run (`simplify_gap_fill.retry_next_run`); downstream keeps the record
+  with the description.
+- Boards skipped this run (deadline, 429, Cloudflare) are simply polled next run: their
+  new postings are not in the store yet.
+- Write order is package → `packages/index.jsonl` line → store. A crash before the index
+  line leaves the postings unseen, so the next run ships them again rather than losing
+  them (an unindexed package file is ignored downstream). Entries unseen for 6 months are
+  forgotten.
+
+## Rate limiting and give-up rules
+
+Workday sits behind Cloudflare, which throttles per client IP across every tenant and
+pod, so pacing is global, not per pod.
+
+1. **Plain 429**: the request is retried up to **10 times** (Retry-After wins, else
+   15/30/60/90/120/180/240/300/300/300 s with jitter); every 429 halves the global rate,
+   which recovers slowly after successes.
+2. **Pod breaker**: a request still throttled after 10 retries pauses its pod for 15 min
+   and its board is retried once at the end of the pod's queue; the second time, the
+   pod's remaining boards are skipped. A `Retry-After` over 10 min skips the pod at once.
+3. **Cloudflare challenge / block** (`cf-mitigated: challenge`, "Just a moment", error
+   1015/1020): retried after a long pause (60/120/300/600/900 s). The **10th** in a run
+   aborts the whole run.
+4. **Across runs**: a run aborted by Cloudflare, or with ≥25 % of its boards skipped for
+   429s, writes `state/backoff.json`. The next daily run starts at half the rate; from
+   the second throttled run in a row, runs inside the window (23 h, 46 h, max 96 h) are
+   skipped. A run that is not throttled out resets it.
 
 ## Output Files
-- `jobs.jsonl.gz`: Gzipped JSONL of `NormalizedJob` records.
-- `result.json`: Structured run summary (`started_at`, `finished_at`, `duration_seconds`, `collect_seconds`, `boards_total`, `boards_polled`, `boards_ok`, `boards_missing`, `boards_failed`, `boards_skipped_deadline`, `jobs_collected`, `rate_limit_cooldowns`, `pods`).
-- `workday.log`: Timestamped run log with periodic progress, 429 cooldowns, and total elapsed time.
 
-## Run CronJob
+| Path | Content | Kept |
+|---|---|---|
+| `result.json` | Latest finished run's summary (schema below) | overwritten |
+| `packages/<run_id>.jobs.jsonl.gz` | Every run's package: all jobs (full) or new jobs only (incremental) | 6 months |
+| `packages/index.jsonl` | One line per package: run_id, mode, status, times, file, jobs, `sha256`, `bytes`, `raw_file`. **Downstream reads this, not the directory.** | lines 6 months |
+| `baseline/<run_id>.full.jobs.jsonl.gz` | Every full package; `legacy-*` = the pre-incremental package | forever |
+| `raw/<run_id>.jobs.jsonl.gz` | Unprocessed Workday JSON (listing row + detail payload) of every shipped job, keyed by `source_fingerprint` | 6 months |
+| `logs/<run_id>.log` | Progress every minute; HTTP / resources / hosts every 5 min; `RUN SUMMARY` | 6 months |
+| `history/runs.jsonl` | One line per run, including `crashed` and `skipped_backoff` runs (with `error`, `git_commit`) | lines 6 months |
+| `history/<run_id>.result.json`, `history/<run_id>.boards.jsonl.gz` | Full result (for a crash: error, traceback, stages reached); one record per board (pod, status, seconds, requests, candidates, new, known, details failed + first errors, error) | 6 months |
+| `history/<run_id>.http_events.jsonl.gz` | Every abnormal HTTP response or network error: pod, method, URL, attempt, status, kind, error, latency, response headers (`cf-ray`, `cf-mitigated`, `retry-after`, `server`, …), body excerpt, action taken (`retry` / `defer_board_pause_pod` / `abandon_pod` / `abort_run` / `fail_request`), wait, global rate, pod state | 6 months |
+| `state/` | `seen.json.gz`, `catalog.jsonl.gz`, `backoff.json` | rewritten |
+
+`result.json` (`schema_version: 2`): `run_id`, `status` (`ok`; `partial` = some boards
+skipped, run stopped by the deadline, or ≥10 % of boards failed; `aborted` = Cloudflare
+abort; `failed` = no board answered; the CLI exits 2 on `aborted` / `failed`),
+`mode` (`full` / `incremental`), `abort` (`{reason, detail}` or null), `started_at`,
+`finished_at`, `duration_seconds`, `stages` (seconds per stage), `code` (`git_commit`,
+`git_dirty`, `source_sha256`), `package` (`file`, `sha256`, `bytes`, `baseline_file`,
+`jobs`, `raw`), `http_events` (file, records), `jobs` (`package`, `workday_new`, `simplify_gap_fill_new`),
+`boards` (`registry`, `new`, `total`, `ok`, `missing`, `failed`, `skipped` by reason,
+`deferred_429`), `postings` (`listed`, `cs_candidates`, `known_skipped`, `details_fetched`,
+`details_failed`),
+`http` (requests, status counts, `rate_limited`, `cloudflare_challenges`, timeouts,
+connection errors, retries, latency avg/p50/p90/p95/p99/max, bytes in/out, rps),
+`pods` (per pod: boards done/total/ok/missing/failed/skipped/deferred, new jobs, known,
+details, duration, state, breaker trips, and its `http` block with in-flight, rps and
+latency), `network` (hostname, local IP, proxy, per pod remote IPs and Cloudflare colos),
+`resources`, `pacing`, `backoff`, `slowest_boards`, `failed_boards` (`[{board, error}]`),
+`missing_boards`, `discovery` (incl. `registry_sha256`), `simplify_gap_fill`, `seen_store`,
+`history`. A run skipped by backoff or one that crashed writes only `history/` and the log
+(`status: skipped_backoff` / `crashed`); `result.json` keeps the last finished run.
+
+## Run CronJob (once a day)
 
 ```cron
-0 2 * * * cd /path/to/intern-ingestion-pipeline && .venv/bin/python -m workday_collector --out-dir data/workday
+0 9 * * * /usr/bin/flock -n /path/data/workday/workday.lock /bin/bash -lc 'cd /path/intern-ingestion-pipeline && .venv/bin/python -m workday_collector --out-dir data/workday >/dev/null 2>> data/workday/logs/cron-stderr.log'
 ```
