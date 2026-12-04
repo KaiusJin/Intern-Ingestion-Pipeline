@@ -3,32 +3,49 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from markdownify import markdownify
 
 from workday_collector.boards import Board
 from workday_collector.domain.location import parse_location
-from workday_collector.domain.normalized_job import NormalizedJob, build_source_fingerprint
+from workday_collector.domain.normalized_job import (
+    NormalizedJob,
+    build_source_fingerprint,
+)
 from workday_collector.relevance import (
     INTERN_TITLE,
     countries_in,
     pick_location,
     title_kind,
 )
+from workday_collector.seen import posting_id
+from workday_collector.throttle import (
+    BoardFetchError,
+    PodAbandonedError,
+    RateLimitedError,
+    RunAbortedError,
+)
+
+if TYPE_CHECKING:
+    from workday_collector.seen import SeenStore
 
 WORKDAY_SEARCHES = ("intern", "co-op")
 WORKDAY_PAGE = 20
 WORKDAY_MAX_PAGES = 25
 WORKDAY_BARREN_PAGES = 2
-_MULTI_LOCATION_RE = re.compile(r"\b\d+\s+locations?\b", re.I)
-_RELATIVE_POSTED = re.compile(r"posted (today|yesterday|(\d+)\+? days? ago)", re.I)
+_MULTI_LOCATION_RE = re.compile(r"\b\d+\s+locations?\b", re.IGNORECASE)
+_RELATIVE_POSTED = re.compile(
+    r"posted (today|yesterday|(\d+)\+? days? ago)", re.IGNORECASE
+)
 
 
 class HttpGet(Protocol):
-    def __call__(self, url: str, params: dict[str, Any] | None = None, json: Any = None) -> Any:
+    def __call__(
+        self, url: str, params: dict[str, Any] | None = None, json: Any = None
+    ) -> Any:
         """GET (or POST ``json``); decoded JSON, or None when the board does not exist."""
 
 
@@ -42,6 +59,16 @@ class BoardResult:
     jobs: list[NormalizedJob]
     listed: int
     exists: bool = True
+    candidates: int = 0
+    known: int = 0
+    details_fetched: int = 0
+    details_failed: int = 0
+    detail_errors: list[str] = field(default_factory=list)
+    # Unprocessed Workday JSON of every job returned: listing row + detail payload.
+    raw: list[dict[str, Any]] = field(default_factory=list)
+    # (job_id, job or None) for every posting resolved; applied to the seen store only
+    # when the board's result is accepted, so a board cut short ships and marks nothing.
+    resolved: list[tuple[str, NormalizedJob | None]] = field(default_factory=list)
 
 
 def html_to_markdown(value: str | None) -> str | None:
@@ -52,7 +79,7 @@ def _iso_date(value: Any) -> date | None:
     if not value:
         return None
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).date()
+        return datetime.fromisoformat(str(value)).date()
     except ValueError:
         return None
 
@@ -98,6 +125,7 @@ def _build_workday_job(
     description: str | None,
     is_remote: bool,
     scope: Scope,
+    extras: dict[str, Any] | None = None,
 ) -> NormalizedJob | None:
     countries = set(hint_countries)
     remote = bool(is_remote)
@@ -128,11 +156,26 @@ def _build_workday_job(
         date_posted=posted,
         is_remote=bool(remote or picked.normalized == "remote"),
         description=description,
+        raw={"workday": extras} if extras else {},
     )
 
 
-def fetch_workday(board: Board, get: HttpGet, scope: Scope) -> BoardResult:
-    """Search a Workday board for internship/co-op postings and fetch in-scope details."""
+def fetch_workday(
+    board: Board,
+    get: HttpGet,
+    scope: Scope,
+    seen: SeenStore | None = None,
+    *,
+    full: bool = True,
+) -> BoardResult:
+    """Search a Workday board for CS internship/co-op postings and fetch their details.
+
+    With ``seen`` and ``full=False`` only postings whose Workday job ID is not in the
+    store get a detail request, and only those are returned (an incremental package).
+    ``seen`` is only read here; ``BoardResult.resolved`` says what to record in it.
+    A detail that fails for a non-throttling reason skips that posting (it is retried
+    next run); throttling and abort errors propagate and end the board.
+    """
     api, public = _workday_urls(board.token)
     candidates: dict[str, dict[str, Any]] = {}
     listed = 0
@@ -161,10 +204,18 @@ def fetch_workday(board: Board, get: HttpGet, scope: Scope) -> BoardResult:
                     candidates.setdefault(path, posting)
             hits = any(INTERN_TITLE.search(p.get("title") or "") for p in postings)
             barren = 0 if hits else barren + 1
-            if not postings or (page + 1) * WORKDAY_PAGE >= total or barren >= WORKDAY_BARREN_PAGES:
+            if (
+                not postings
+                or (page + 1) * WORKDAY_PAGE >= total
+                or barren >= WORKDAY_BARREN_PAGES
+            ):
                 break
 
     jobs = []
+    raw_records: list[dict[str, Any]] = []
+    fetched = known = considered = failed = 0
+    errors: list[str] = []
+    resolved: list[tuple[str, NormalizedJob | None]] = []
     tenant = board.token.split("/")[1]
     for path, posting in candidates.items():
         title = posting.get("title") or ""
@@ -173,12 +224,26 @@ def fetch_workday(board: Board, get: HttpGet, scope: Scope) -> BoardResult:
         listed_location = posting.get("locationsText") or ""
         if not _should_fetch_detail(listed_location, scope):
             continue
-        detail = get(f"{api}{path}")
+        considered += 1
+        job_key = posting_id(path, posting)
+        if seen is not None and seen.known(board.token, job_key) and not full:
+            known += 1
+            continue
+        try:
+            detail = get(f"{api}{path}")
+        except (RateLimitedError, PodAbandonedError, RunAbortedError):
+            raise
+        except BoardFetchError as exc:
+            failed += 1
+            errors.append(f"{path}: {exc}")
+            continue
+        fetched += 1
         info = (detail or {}).get("jobPostingInfo") or {}
         if not info:
             continue
         full_title = info.get("title") or title
         if title_kind(full_title) is None:
+            resolved.append((job_key, None))
             continue
         country = (info.get("country") or {}).get("descriptor")
         locations = [
@@ -197,7 +262,43 @@ def fetch_workday(board: Board, get: HttpGet, scope: Scope) -> BoardResult:
             description=html_to_markdown(info.get("jobDescription")),
             is_remote=info.get("remoteType") == "Remote",
             scope=scope,
+            extras={
+                "job_req_id": info.get("jobReqId"),
+                "job_posting_id": info.get("jobPostingId"),
+                "listing_job_id": job_key,
+                "time_type": info.get("timeType"),
+                "remote_type": info.get("remoteType"),
+                "locations": [loc for loc in locations if loc],
+                "country": country,
+                "posted_on": info.get("postedOn"),
+                "start_date": info.get("startDate"),
+                "board": board.token,
+                "collected_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            },
         )
+        resolved.append((job_key, job))
         if job is not None:
             jobs.append(job)
-    return BoardResult(jobs, listed)
+            raw_records.append(
+                {
+                    "source": "workday",
+                    "source_fingerprint": job.source_fingerprint,
+                    "board": board.token,
+                    "company": board.company,
+                    "job_id": job_key,
+                    "detail_url": f"{api}{path}",
+                    "listing": posting,
+                    "detail": detail,
+                }
+            )
+    return BoardResult(
+        jobs,
+        listed,
+        candidates=considered,
+        known=known,
+        details_fetched=fetched,
+        details_failed=failed,
+        detail_errors=errors,
+        raw=raw_records,
+        resolved=resolved,
+    )
