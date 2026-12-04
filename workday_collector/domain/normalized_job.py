@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import hashlib
 from datetime import date
+from enum import StrEnum
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from pydantic import BaseModel, Field
 
 from workday_collector.domain.location import Location
+
+
+class WorkMode(StrEnum):
+    ONSITE = "onsite"
+    HYBRID = "hybrid"
+    REMOTE = "remote"
+    UNKNOWN = "unknown"
 
 
 class NormalizedJob(BaseModel):
@@ -25,7 +33,8 @@ class NormalizedJob(BaseModel):
     ats_board: str | None = None
     location: Location = Field(default_factory=Location)
     date_posted: date | None = None
-    is_remote: bool = False
+    # The work mode as the source states it; None leaves it to downstream inference.
+    work_mode: WorkMode | None = None
     description: str | None = None
     raw: dict[str, Any] = Field(default_factory=dict)
 
