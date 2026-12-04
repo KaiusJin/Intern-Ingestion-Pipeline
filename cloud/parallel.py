@@ -820,7 +820,7 @@ def fetch_workday_from_csc(
         "name": WORKDAY_SHARD,
         "kind": "workday",
         "jobs": len(jobs),
-        # The CSC run's own duration; the SCP time says nothing about collection.
+        # The CSC run's own duration.
         "seconds": reported.get("duration_seconds"),
         "stats": stats,
         "failures": [],

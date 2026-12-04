@@ -173,10 +173,11 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
 
 
 def _archive_legacy_package(out_dir: Path) -> list[str]:
-    """Before the first incremental-era run, move the old full package into baseline/.
+    """On a run without a seen store, move a top-level full package into baseline/.
 
-    The top-level ``jobs.jsonl.gz`` is moved, not copied: packages now live only in
-    ``packages/``, and a stale top-level file would look like a current package.
+    The top-level ``jobs.jsonl.gz`` (and its ``result.json``) become
+    ``baseline/legacy-<mtime>.*``. The package is moved, not copied: packages live only
+    in ``packages/`` and ``baseline/``, and a top-level file would look like a current one.
     """
     moved: list[str] = []
     jobs = out_dir / "jobs.jsonl.gz"
@@ -503,7 +504,7 @@ def run_workday_collection(
         full = force_full or not seen.exists
         legacy = [] if seen.exists else _archive_legacy_package(out_dir)
         if legacy:
-            log(f"Archived the pre-incremental package to {', '.join(legacy)}")
+            log(f"Archived the top-level jobs.jsonl.gz to {', '.join(legacy)}")
         catalog = load_catalog(catalog_path)
         log(
             f"Mode: {'FULL (baseline)' if full else 'incremental'}; seen store "

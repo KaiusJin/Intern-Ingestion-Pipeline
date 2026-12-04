@@ -1,4 +1,4 @@
-"""Real location strings that used to be misread.
+"""Real location strings and how they are read.
 
 Each case comes from the SimplifyJobs listings or from LinkedIn/ATS formats.
 """

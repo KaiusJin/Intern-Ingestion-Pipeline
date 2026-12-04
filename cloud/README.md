@@ -2,7 +2,7 @@
 
 A batch pipeline that GitHub Actions runs on a schedule as a set of parallel
 jobs (`cloud/parallel.py`, `.github/workflows/cloud-jobs.yml`). `python -m cloud.run`
-still runs the whole campaign in one process (local/manual runs).
+also runs the whole campaign in one process (local/manual runs).
 It publishes the job feed the WeCanFindIntern desktop app downloads; the app never
 imports this code. The domain contracts it shares with the app (`NormalizedJob`,
 `Location`, canonical jobs, classification, salary, the feed format) are a copy in

@@ -21,6 +21,8 @@ concurrency:
 
 jobs:
   deploy:
+    # Runs once the R2 bucket is configured for this repository.
+    if: ${{ vars.R2_BUCKET != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

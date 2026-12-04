@@ -270,7 +270,7 @@ function bars(title, counts) {
 function shardInfo(name, s) {
   const st = s.stats || {};
   const kind = s.kind || name.split("-")[0];
-  // Reports from before the rename only carry the deadline reason.
+  // Some stored reports carry only the deadline reason.
   const boardsSkipped = st.ats_boards_skipped ?? st.ats_boards_skipped_deadline;
   const waits = sum(st.ats_rate_limited, st.linkedin_rate_limit_waits, st.linkedin_detail_rate_limit_waits,
     st.linkedin_retry_detail_rate_limit_waits, st.indeed_rate_limit_waits);

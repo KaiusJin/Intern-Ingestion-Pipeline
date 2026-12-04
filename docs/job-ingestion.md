@@ -352,7 +352,7 @@ The `Public job feed` workflow is the operational entry point for collection and
 
 `cloud/location/` owns every location rule the collector applies. It produces
 the domain `Location` model, so stored rows keep one shape; the desktop app
-keeps using its own `wecanfindintern.domain.location` for display.
+uses its own `wecanfindintern.domain.location` for display.
 
 | Module | Responsibility |
 |---|---|

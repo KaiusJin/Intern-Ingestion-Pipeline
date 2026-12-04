@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
+import pytest
+
 from workday_collector import DEFAULT_BOARDS_PATH, load_boards
 from workday_collector.location import format_location_display, parse_location
 from workday_collector.run import main, run_workday_collection
@@ -33,6 +35,9 @@ def test_all_modules_importable() -> None:
         importlib.import_module(name)
 
 
+@pytest.mark.skipif(
+    not DEFAULT_BOARDS_PATH.exists(), reason="config/job_boards.json is local, not in git"
+)
 def test_registry_loads() -> None:
     boards = load_boards(DEFAULT_BOARDS_PATH)
     assert any(b.provider == "workday" for b in boards)

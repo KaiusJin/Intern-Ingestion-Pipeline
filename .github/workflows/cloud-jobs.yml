@@ -14,7 +14,9 @@ name: Public job feed
 # (workday_collector, see README.md); the workday job downloads every CSC package
 # not yet published, and workday-ack marks them published once publish succeeded.
 # LinkedIn shards drop IDs seen in the last 24 h; linkedin-details retries the
-# JDs the shards could not fetch. A missing shard is a hard failure (red run); everything else is published.
+# JDs the shards could not fetch. Every job is skipped until the repository variable
+# R2_BUCKET is set, so the workflow stays idle until its secrets are configured.
+# A missing shard is a hard failure (red run); everything else is published.
 on:
   schedule:
     # 03:17 and 15:17 EST (08:17 and 20:17 UTC). CSC finishes its 00:00 run in ~2 h, so
@@ -40,7 +42,7 @@ env:
 
 jobs:
   validate:
-    if: ${{ inputs.validate_database_only }}
+    if: ${{ vars.R2_BUCKET != '' && inputs.validate_database_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -98,7 +100,7 @@ jobs:
           PYTHON
 
   plan:
-    if: ${{ !inputs.validate_database_only }}
+    if: ${{ vars.R2_BUCKET != '' && !inputs.validate_database_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -128,7 +130,7 @@ jobs:
           if-no-files-found: error
 
   discover:
-    if: ${{ !inputs.validate_database_only }}
+    if: ${{ vars.R2_BUCKET != '' && !inputs.validate_database_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -284,7 +286,7 @@ jobs:
 
   workday:
     name: workday csc-fetch
-    if: ${{ !inputs.validate_database_only }}
+    if: ${{ vars.R2_BUCKET != '' && !inputs.validate_database_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
