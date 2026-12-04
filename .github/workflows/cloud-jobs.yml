@@ -3,20 +3,22 @@ name: Public job feed
 # Parallel campaign (see cloud/parallel.py):
 #   plan ─┬─ indeed ──────────────────────────────────────┐
 #         └─ linkedin × term × country ── linkedin-details ┤
-#   discover ─┬─ boards ──────────────────────────────────┼─ merge ─ simplify-gap-fill ─ publish
-#             └─ workday (csc-fetch) ─────────────────────┘
+#   discover ─── boards ──────────────────────────────────┼─ merge ─ simplify-gap-fill ─ publish ─ workday-ack
+#   workday (CSC package fetch) ──────────────────────────┘
 # publish = dedupe + persist → 4-month archive → R2 feed → ops report.
 # Every job after the collectors runs even when collectors failed; publish also
 # runs when simplify-gap-fill failed.
 # Collector shards hold no database or R2 secrets. Each runs on its own egress
 # IP, so LinkedIn rate limits apply per shard. Workday (including SimplifyJobs
-# Workday gap-fill) runs independently on CSC (09:00 and 21:00 EST); this workflow
-# fetches the latest CSC output via SCP (skipping if unchanged since last run).
+# Workday gap-fill) runs on CSC once a day at 00:00 America/Toronto
+# (workday_collector, see README.md); the workday job downloads every CSC package
+# not yet published, and workday-ack marks them published once publish succeeded.
 # LinkedIn shards drop IDs seen in the last 24 h; linkedin-details retries the
 # JDs the shards could not fetch. A missing shard is a hard failure (red run); everything else is published.
 on:
   schedule:
-    # 03:17 and 15:17 EST (08:17 and 20:17 UTC), ~6h after CSC's 09:00 and 21:00 EST runs.
+    # 03:17 and 15:17 EST (08:17 and 20:17 UTC). CSC finishes its 00:00 run in ~2 h, so
+    # the first fetch picks it up; the second one usually finds no new package.
     - cron: '17 8,20 * * *'
   workflow_dispatch:
     inputs:
@@ -129,8 +131,6 @@ jobs:
     if: ${{ !inputs.validate_database_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    outputs:
-      workday: ${{ steps.discover.outputs.workday }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -143,8 +143,7 @@ jobs:
             pyproject.toml
             cloud/requirements.txt
       - run: python -m pip install -r cloud/requirements.txt
-      - id: discover
-        run: python -m cloud.parallel discover work/discover
+      - run: python -m cloud.parallel discover work/discover
       - uses: actions/upload-artifact@v4
         with:
           name: discover
@@ -285,8 +284,7 @@ jobs:
 
   workday:
     name: workday csc-fetch
-    needs: [plan, discover]
-    if: ${{ needs.discover.outputs.workday != '[]' }}
+    if: ${{ !inputs.validate_database_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -301,7 +299,7 @@ jobs:
             pyproject.toml
             cloud/requirements.txt
       - run: python -m pip install -r cloud/requirements.txt
-      - name: Fetch latest Workday output from CSC
+      - name: Fetch unpublished Workday packages from CSC
         env:
           CSC_SSH_HOST: ${{ secrets.CSC_SSH_HOST }}
           CSC_SSH_USER: ${{ secrets.CSC_SSH_USER }}
@@ -431,3 +429,34 @@ jobs:
         # DATABASE_URL is only listed so its value is redacted from the uploaded log.
         # Uploads run.log (if any) plus every finished job's log and an index.
         run: python -m cloud.ops.report upload-log run.log || true
+
+  workday-ack:
+    # Mark the fetched Workday packages published on CSC, so the next run fetches only
+    # newer ones. Skipped when publish failed: the same packages are fetched again.
+    needs: [workday, publish]
+    if: ${{ always() && needs.workday.result == 'success' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            cloud/requirements.txt
+      - run: python -m pip install -r cloud/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: out-workday-csc
+          path: artifacts/out-workday-csc
+      - name: Acknowledge published Workday packages on CSC
+        env:
+          CSC_SSH_HOST: ${{ secrets.CSC_SSH_HOST }}
+          CSC_SSH_USER: ${{ secrets.CSC_SSH_USER }}
+          CSC_SSH_KEY: ${{ secrets.CSC_SSH_KEY }}
+          CSC_KNOWN_HOSTS: ${{ secrets.CSC_KNOWN_HOSTS }}
+        run: python -m cloud.parallel ack-workday artifacts

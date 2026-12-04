@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
+import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from cloud import parallel
 from cloud.sources.job_boards.simplify import SimplifyListing
@@ -51,64 +58,185 @@ def test_linkedin_matrix_has_one_shard_per_search_term_and_country():
     assert len(parallel._definitions_for(definitions, "indeed", None)) == 4
 
 
-def test_fetch_workday_from_csc_skips_when_unchanged_and_downloads_when_new(
-    tmp_path: Path, monkeypatch
-):
-    from types import SimpleNamespace
-
+def _csc_env(monkeypatch) -> None:
     monkeypatch.setenv("CSC_SSH_HOST", "hfcs.example")
     monkeypatch.setenv("CSC_SSH_USER", "alice")
     monkeypatch.setenv("CSC_SSH_KEY", "fake-key")
     monkeypatch.setenv("CSC_KNOWN_HOSTS", "hfcs.example ssh-ed25519 AAAA")
 
-    csc_result = json.dumps(
-        {
-            "finished_at": "2026-12-01T03:06:24+00:00",
-            "jobs_collected": 42,
-            "boards_ok": 100,
-            "boards_missing": 2,
-            "boards_failed": 1,
-            "boards_skipped_deadline": 0,
-            "rate_limit_cooldowns": 0,
-            "failed_boards": ["workday:bad.wd1.myworkdayjobs.com/bad/Site (HTTP 403)"],
-        }
+
+def _local_csc(calls: list[list[str]]):
+    """Run the "remote" commands against a local directory standing in for CSC."""
+
+    def run(cmd, **_kwargs):
+        calls.append(cmd)
+        if cmd[0] == "scp":
+            shutil.copy(cmd[-2].split(":", 1)[1], cmd[-1])
+            return SimpleNamespace(stdout="")
+        assert cmd[0] == "ssh"
+        return subprocess.run(cmd[-1], shell=True, capture_output=True, text=True, check=True)
+
+    return run
+
+
+def _csc_package(csc: Path, run_id: str, jobs: list[NormalizedJob], *, sha256: str | None = None):
+    path = csc / "packages" / f"{run_id}.jobs.jsonl.gz"
+    parallel.write_jobs(path, jobs)
+    entry = {
+        "run_id": run_id,
+        "mode": "incremental",
+        "status": "ok",
+        "file": f"packages/{run_id}.jobs.jsonl.gz",
+        "jobs": len(jobs),
+        "sha256": sha256 or hashlib.sha256(path.read_bytes()).hexdigest(),
+        "bytes": path.stat().st_size,
+    }
+    with (csc / "packages" / "index.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry) + "\n")
+
+
+def _csc_dir(tmp_path: Path) -> Path:
+    csc = tmp_path / "csc"
+    (csc / "packages").mkdir(parents=True)
+    (csc / "history").mkdir()
+    _csc_package(csc, "2026-12-01_00-00-00", [job("old", "workday")])
+    _csc_package(csc, "2026-12-02_00-00-00", [job("gap", "workday"), job("a", "workday")])
+    _csc_package(
+        csc,
+        "2026-12-03_00-00-00",
+        [job("gap", "workday", description="the JD"), job("b", "workday")],
+    )
+    # An unindexed (incomplete) package is never read.
+    parallel.write_jobs(csc / "packages" / "2026-12-04_00-00-00.jobs.jsonl.gz", [job("x")])
+    (csc / "published_run_id.txt").write_text("2026-12-01_00-00-00\n")
+    (csc / "result.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "run_id": "2026-12-03_00-00-00",
+                "status": "partial",
+                "mode": "incremental",
+                "abort": None,
+                "finished_at": "2026-12-03T06:00:00+00:00",
+                "duration_seconds": 3600.5,
+                "boards": {
+                    "total": 100,
+                    "ok": 90,
+                    "missing": 2,
+                    "failed": 3,
+                    "skipped": {"deadline": 0, "rate_limited": 4, "cloudflare": 1},
+                },
+                "http": {"rate_limited": 12, "cloudflare_challenges": 7},
+                "needs_attention": False,
+                "failed_boards": [{"board": "workday:bad/Site", "error": "HTTP 403"}],
+            }
+        )
+    )
+    (csc / "history" / "runs.jsonl").write_text(
+        json.dumps({"run_id": "2026-12-02_00-00-00", "status": "ok"})
+        + "\n"
+        + json.dumps(
+            {"run_id": "2026-12-04_00-00-00", "status": "skipped_backoff", "needs_attention": True}
+        )
+        + "\n"
+    )
+    return csc
+
+
+def test_fetch_workday_downloads_every_unpublished_package(tmp_path: Path, monkeypatch):
+    _csc_env(monkeypatch)
+    csc = _csc_dir(tmp_path)
+    calls: list[list[str]] = []
+    now = datetime(2026, 12, 4, 18, tzinfo=UTC)
+    result = parallel.fetch_workday_from_csc(
+        tmp_path / "out", remote_dir=str(csc), runner=_local_csc(calls), now=now
     )
 
-    marker = {"value": "2026-12-01T03:06:24+00:00"}
-    scp_called = {"count": 0}
+    jobs = {j.source_fingerprint: j for j in parallel.read_jobs(tmp_path / "out" / "jobs.jsonl.gz")}
+    assert set(jobs) == {"gap", "a", "b"}
+    assert jobs["gap"].description == "the JD"  # the record with the JD wins
+    assert result["name"] == "workday-csc" and result["jobs"] == 3
+    assert result["seconds"] == 3600.5 and "budget_seconds" not in result
+    assert result["failures"] == []
+    assert result["failed_boards"] == [{"board": "workday:bad/Site", "error": "HTTP 403"}]
+    assert result["stats"] == {
+        "ats_boards": 100,
+        "ats_boards_ok": 90,
+        "ats_boards_failed": 3,
+        "ats_boards_missing": 2,
+        "ats_boards_skipped": 5,
+        "ats_boards_skipped_rate_limited": 4,
+        "ats_boards_skipped_cloudflare": 1,
+        "ats_rate_limited": 12,
+        "workday_cloudflare_challenges": 7,
+        "workday_package_count": 2,
+        "workday_new_jobs": 3,
+        "workday_needs_attention": 1,
+    }
+    info = result["csc"]
+    assert info["packages"] == ["2026-12-02_00-00-00", "2026-12-03_00-00-00"]
+    assert info["status"] == "partial" and info["mode"] == "incremental"
+    assert info["age_hours"] == 36.0
+    assert info["needs_attention"] is True
+    assert info["latest_attempt"]["status"] == "skipped_backoff"
+    # Fetching never moves the marker; only ack-workday does.
+    assert (csc / "published_run_id.txt").read_text().strip() == "2026-12-01_00-00-00"
+    assert not any("printf" in cmd[-1] for cmd in calls)
 
-    def fake_runner(cmd, **_kwargs):
-        if cmd[0] == "scp":
-            scp_called["count"] += 1
-            parallel.write_jobs(Path(cmd[-1]), [job("wd-1", "workday")])
-            return SimpleNamespace(stdout="")
-        remote_cmd = cmd[-1]
-        if "result.json" in remote_cmd:
-            return SimpleNamespace(stdout=csc_result)
-        if "last_fetched.txt" in remote_cmd and remote_cmd.startswith("cat"):
-            return SimpleNamespace(stdout=marker["value"] + "\n")
-        if "last_fetched.txt" in remote_cmd and remote_cmd.startswith("printf"):
-            marker["value"] = "2026-12-01T03:06:24+00:00"
-            return SimpleNamespace(stdout="")
-        raise AssertionError(f"unexpected command: {cmd}")
 
-    out_skip = tmp_path / "skip"
-    res_skip = parallel.fetch_workday_from_csc(out_skip, runner=fake_runner)
-    assert res_skip["name"] == "workday-csc"
-    assert res_skip["jobs"] == 0
-    assert res_skip["stats"] == {"workday_skipped_unchanged": 1}
-    assert scp_called["count"] == 0
+def test_ack_workday_moves_the_marker_and_the_next_fetch_is_empty(tmp_path: Path, monkeypatch):
+    _csc_env(monkeypatch)
+    csc = _csc_dir(tmp_path)
+    monkeypatch.setenv("CSC_WORKDAY_DIR", str(csc))
+    runner = _local_csc([])
+    artifacts = tmp_path / "artifacts"
+    parallel.fetch_workday_from_csc(artifacts / "out-workday-csc", runner=runner)
+    _shard(artifacts, "indeed", "indeed", [job("i")])
 
-    marker["value"] = "2026-11-30T15:00:00+00:00"
-    out_new = tmp_path / "new"
-    res_new = parallel.fetch_workday_from_csc(out_new, runner=fake_runner)
-    assert res_new["name"] == "workday-csc"
-    assert res_new["jobs"] == 42
-    assert res_new["stats"]["boards_ok"] == 100
-    assert len(res_new["failures"]) == 1
-    assert scp_called["count"] == 1
-    assert marker["value"] == "2026-12-01T03:06:24+00:00"
-    assert [j.source_fingerprint for j in parallel.read_jobs(out_new / "jobs.jsonl.gz")] == ["wd-1"]
+    assert parallel.acknowledge_workday(artifacts, runner=runner) == "2026-12-03_00-00-00"
+    assert (csc / "published_run_id.txt").read_text().strip() == "2026-12-03_00-00-00"
+
+    again = parallel.fetch_workday_from_csc(tmp_path / "again", runner=runner)
+    assert again["jobs"] == 0 and again["csc"]["packages"] == []
+    # The run's counters were reported by the fetch that ingested its package.
+    assert not any(key.startswith("ats_") for key in again["stats"])
+    assert again["stats"]["workday_package_count"] == 0
+    assert parallel.acknowledge_workday(tmp_path / "again", runner=runner) is None
+
+
+def test_ack_workday_never_moves_the_marker_back(tmp_path: Path, monkeypatch):
+    _csc_env(monkeypatch)
+    csc = _csc_dir(tmp_path)
+    monkeypatch.setenv("CSC_WORKDAY_DIR", str(csc))
+    runner = _local_csc([])
+    parallel.fetch_workday_from_csc(tmp_path / "out", runner=runner)
+    (csc / "published_run_id.txt").write_text("2026-12-09_00-00-00\n")
+    assert parallel.acknowledge_workday(tmp_path, runner=runner) == "2026-12-09_00-00-00"
+    assert (csc / "published_run_id.txt").read_text().strip() == "2026-12-09_00-00-00"
+
+
+def test_fetch_workday_rejects_a_package_that_does_not_match_its_index(tmp_path: Path, monkeypatch):
+    _csc_env(monkeypatch)
+    csc = tmp_path / "csc"
+    (csc / "packages").mkdir(parents=True)
+    _csc_package(csc, "2026-12-02_00-00-00", [job("a", "workday")], sha256="0" * 64)
+    with pytest.raises(RuntimeError, match="sha256"):
+        parallel.fetch_workday_from_csc(
+            tmp_path / "out", remote_dir=str(csc), runner=_local_csc([])
+        )
+
+
+def test_first_fetch_without_marker_or_result_takes_every_package(tmp_path: Path, monkeypatch):
+    _csc_env(monkeypatch)
+    csc = _csc_dir(tmp_path)
+    (csc / "published_run_id.txt").unlink()
+    (csc / "result.json").unlink()
+    result = parallel.fetch_workday_from_csc(
+        tmp_path / "out", remote_dir=str(csc), runner=_local_csc([])
+    )
+    assert result["csc"]["packages"][0] == "2026-12-01_00-00-00"
+    assert result["jobs"] == 4 and result["seconds"] is None
+    assert result["csc"]["age_hours"] is None
 
 
 def test_jobs_and_listings_round_trip(tmp_path: Path):
@@ -165,9 +293,6 @@ def test_gather_artifacts_merges_shards_and_flags_missing_ones(tmp_path: Path):
         {
             "stats": {"stapply_jobs_kept": 1},
             "seconds": 60,
-            "workday": [
-                {"shard": "wd1", "pods": ["workday:wd1.myworkdayjobs.com"], "part": [0, 1]}
-            ],
         },
     )
     parallel.write_jobs(tmp_path / "discover" / "stapply.jsonl.gz", [job("s", "oracle")])
@@ -196,7 +321,7 @@ def test_gather_artifacts_merges_shards_and_flags_missing_ones(tmp_path: Path):
     assert collected.query_stats["succeeded"] == 3 and collected.query_stats["failed"] == 1
     assert collected.query_stats["stapply_jobs_kept"] == 1
     missing = sorted(name for name, s in collected.shards.items() if s.get("missing"))
-    assert missing == ["linkedin-details", "linkedin-ml", "workday-wd1"]
+    assert missing == ["linkedin-details", "linkedin-ml", "workday-csc"]
     assert any("linkedin-ml" in f for f in collected.failures)
     assert "us-swe:linkedin:429" in collected.failures
 
@@ -220,8 +345,8 @@ def test_gather_artifacts_without_discover_still_publishes(tmp_path: Path):
 def test_set_output_writes_github_output(tmp_path: Path, monkeypatch):
     target = tmp_path / "out.txt"
     monkeypatch.setenv("GITHUB_OUTPUT", str(target))
-    parallel.set_output("workday", [{"shard": "wd1"}])
-    assert target.read_text() == 'workday=[{"shard":"wd1"}]\n'
+    parallel.set_output("linkedin", [{"shard": "swe"}])
+    assert target.read_text() == 'linkedin=[{"shard":"swe"}]\n'
 
 
 def test_only_missing_shards_are_hard_failures(tmp_path: Path):
@@ -235,6 +360,7 @@ def test_only_missing_shards_are_hard_failures(tmp_path: Path):
         },
     )
     _shard(tmp_path, "indeed", "indeed", [job("i")])
+    _shard(tmp_path, "workday-csc", "workday", [])
     _shard(
         tmp_path,
         "linkedin-swe",
@@ -263,8 +389,8 @@ def test_signal_outcome_is_red_only_for_hard_failures(capsys):
     assert "::warning title=Collection::1 soft failures" in capsys.readouterr().out
 
     hard = SimpleNamespace(
-        failures=("workday-wd1: shard produced no artifact", "us-swe:linkedin:429"),
-        hard_failures=("workday-wd1: shard produced no artifact",),
+        failures=("workday-csc: shard produced no artifact", "us-swe:linkedin:429"),
+        hard_failures=("workday-csc: shard produced no artifact",),
     )
     with pytest.raises(RuntimeError, match="1 hard failures"):
         signal_outcome(hard)
@@ -375,7 +501,7 @@ def _collector_artifacts(root: Path) -> None:
             "linkedin": [],
         },
     )
-    parallel.write_json(root / "discover" / "discover.json", {"stats": {}, "workday": []})
+    parallel.write_json(root / "discover" / "discover.json", {"stats": {}})
     parallel.write_jobs(root / "discover" / "stapply.jsonl.gz", [job("s", "oracle")])
     listing = SimplifyListing(
         "internships",
@@ -390,6 +516,7 @@ def _collector_artifacts(root: Path) -> None:
     )
     parallel.write_json(root / "discover" / "simplify.json", [parallel._listing_to_dict(listing)])
     _shard(root, "indeed", "indeed", [job("i")], stats={"succeeded": 1})
+    _shard(root, "workday-csc", "workday", [])
     _shard(root, "boards", "boards", [job("g", "greenhouse")])
 
 

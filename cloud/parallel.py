@@ -4,12 +4,14 @@ GitHub Actions runs each step as its own job (see ``.github/workflows/cloud-jobs
 
 - ``plan``      reads the database once: sweep window and the LinkedIn IDs seen in
                the last 24 h (shards discard them); emits the LinkedIn matrix.
-- ``discover``  merges the board registry with SimplifyJobs and Stapply, keeps the
-               Stapply jobs, and emits the Workday matrix (one shard per pod).
-- ``collect``   one shard: ``indeed``, ``linkedin`` (one search term in one country),
-               ``boards`` (Greenhouse/Lever/Ashby) or ``workday`` (one pod group).
-               Shards never touch the database or any secret, and each runner has
-               its own egress IP, so LinkedIn and Workday limits apply per shard.
+- ``discover``  merges the board registry with SimplifyJobs and Stapply and keeps the
+               Stapply jobs.
+- ``collect``   one shard: ``indeed``, ``linkedin`` (one search term in one country)
+               or ``boards`` (Greenhouse/Lever/Ashby). Shards never touch the database
+               or any secret, and each runner has its own egress IP, so LinkedIn
+               limits apply per shard.
+- ``fetch-workday`` downloads the Workday packages the CSC collector
+               (``workday_collector``, daily cron on CSC) wrote since the last publish.
 - ``collect linkedin-details`` runs after the LinkedIn shards and retries the JD of
                every LinkedIn job they returned without one (same waits and budget).
 - ``merge``     combines every collector artifact (best record per fingerprint) and
@@ -20,10 +22,13 @@ GitHub Actions runs each step as its own job (see ``.github/workflows/cloud-jobs
                archives jobs older than four months, publishes the feed and writes
                the ops report. It runs without the gap-fill artifact if that job
                failed (soft failure). A missing collector shard is a hard failure.
+- ``ack-workday`` runs after a successful publish and records on CSC the newest
+               Workday package published, so the next fetch starts after it.
 
 Usage: ``python -m cloud.parallel {plan,discover} OUT``,
 ``python -m cloud.parallel merge ARTIFACTS OUT``,
-``python -m cloud.parallel gap-fill MERGED OUT`` and
+``python -m cloud.parallel gap-fill MERGED OUT``,
+``python -m cloud.parallel {fetch-workday OUT,ack-workday ARTIFACTS}`` and
 ``python -m cloud.parallel collect KIND [SHARD] --plan DIR [--discover DIR] --out OUT``.
 """
 
@@ -33,6 +38,7 @@ import argparse
 import asyncio
 import dataclasses
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -216,13 +222,11 @@ def discover(out: Path, config_path: Path = DEFAULT_PLAN_PATH) -> dict[str, Any]
     save_boards(out / "boards.json", boards, note="Boards for this run (registry + discovery).")
     write_jobs(out / "stapply.jsonl.gz", stapply_jobs)
     write_json(out / "simplify.json", [_listing_to_dict(item) for item in listings])
-    shards = [{"shard": "csc"}]
-    data = {"stats": stats, "workday": shards, "seconds": round(time.monotonic() - started)}
+    data = {"stats": stats, "seconds": round(time.monotonic() - started)}
     write_json(out / "discover.json", data)
-    set_output("workday", shards)
     log(
         f"Discover: {len(boards)} boards, {len(stapply_jobs)} Stapply jobs, "
-        f"{len(listings)} SimplifyJobs listings, Workday shards {[s['shard'] for s in shards]}"
+        f"{len(listings)} SimplifyJobs listings"
     )
     return data
 
@@ -369,10 +373,12 @@ class Collected:
 
 
 def expected_shards(plan_data: dict[str, Any], discover_data: dict[str, Any] | None) -> list[str]:
-    names = ["indeed", "boards"] if discover_data is not None else ["indeed"]
+    names = (
+        ["indeed", "boards", WORKDAY_SHARD]
+        if discover_data is not None
+        else ["indeed", WORKDAY_SHARD]
+    )
     names += [f"linkedin-{item['shard']}" for item in plan_data.get("linkedin", [])]
-    if discover_data is not None:
-        names += [f"workday-{item['shard']}" for item in discover_data.get("workday", [])]
     return names
 
 
@@ -413,6 +419,9 @@ def gather_artifacts(root: Path) -> Collected:
             "stats": result.get("stats") or {},
             "failure_samples": [str(f)[:300] for f in (result.get("failures") or [])[:25]],
         }
+        for extra in ("csc", "failed_boards"):
+            if result.get(extra) is not None:
+                shards[result["name"]][extra] = result[extra]
     listings: list[SimplifyListing] = []
     if discover_data is not None:
         totals.update(discover_data.get("stats") or {})
@@ -620,31 +629,24 @@ async def run_from_artifacts(root: Path, batch_size: int, config_path: Path = DE
 
 # --------------------------------------------------------------------------- fetch-workday
 
+CSC_WORKDAY_DIR = "~/intern-ingestion-pipeline/data/workday"
+# Last Workday run_id whose package was published; written by ``ack-workday`` only.
+ACK_FILE = "published_run_id.txt"
+WORKDAY_SHARD = "workday-csc"
+FAILED_BOARD_SAMPLES = 25
 
-def fetch_workday_from_csc(
-    out: Path,
-    *,
-    remote_dir: str | None = None,
-    runner: Any = subprocess.run,
-) -> dict[str, Any]:
-    """Fetch the latest Workday output from CSC via SSH/SCP, skipping if unchanged.
 
-    Compares ``result.json['finished_at']`` against ``last_fetched.txt`` stored in
-    the same directory on CSC. Holds no database or R2 secrets.
-    """
-    host = os.environ["CSC_SSH_HOST"].strip()
-    user = os.environ["CSC_SSH_USER"].strip()
-    key = os.environ["CSC_SSH_KEY"]
-    known_hosts = os.environ["CSC_KNOWN_HOSTS"]
-    workday_dir = (
-        remote_dir or os.getenv("CSC_WORKDAY_DIR") or "~/intern-ingestion-pipeline/data/workday"
-    ).rstrip("/")
+class _CscSession:
+    """SSH/SCP to the CSC Workday output directory with a throwaway key file."""
 
-    started = time.monotonic()
-    out.mkdir(parents=True, exist_ok=True)
-    target = f"{user}@{host}"
-
-    with tempfile.TemporaryDirectory(prefix="csc-ssh-") as tmpdir:
+    def __init__(self, tmpdir: str, runner: Any, remote_dir: str | None) -> None:
+        host = os.environ["CSC_SSH_HOST"].strip()
+        user = os.environ["CSC_SSH_USER"].strip()
+        key = os.environ["CSC_SSH_KEY"]
+        known_hosts = os.environ["CSC_KNOWN_HOSTS"]
+        self.dir = (remote_dir or os.getenv("CSC_WORKDAY_DIR") or CSC_WORKDAY_DIR).rstrip("/")
+        self.target = f"{user}@{host}"
+        self.runner = runner
         key_path = Path(tmpdir) / "id_key"
         known_path = Path(tmpdir) / "known_hosts"
         key_path.write_text(key if key.endswith("\n") else key + "\n", encoding="utf-8")
@@ -652,7 +654,7 @@ def fetch_workday_from_csc(
         known_path.write_text(
             known_hosts if known_hosts.endswith("\n") else known_hosts + "\n", encoding="utf-8"
         )
-        ssh_opts = [
+        self.opts = [
             "-i",
             str(key_path),
             "-o",
@@ -665,72 +667,214 @@ def fetch_workday_from_csc(
             "StrictHostKeyChecking=yes",
         ]
 
-        res_proc = runner(
-            ["ssh", *ssh_opts, target, f"cat {workday_dir}/result.json"],
-            capture_output=True,
-            text=True,
-            check=True,
+    def read(self, relative: str, *, tail: int | None = None) -> str:
+        """A file under the Workday directory; empty when it does not exist."""
+        reader = f"tail -n {tail}" if tail else "cat"
+        command = f"{reader} {self.dir}/{relative} 2>/dev/null || true"
+        proc = self.runner(
+            ["ssh", *self.opts, self.target, command], capture_output=True, text=True, check=True
         )
-        csc = json.loads(res_proc.stdout)
-        finished_at = str(csc.get("finished_at") or "").strip()
-        if not finished_at:
-            raise RuntimeError("CSC result.json is missing finished_at")
+        return proc.stdout
 
-        marker_proc = runner(
-            ["ssh", *ssh_opts, target, f"cat {workday_dir}/last_fetched.txt 2>/dev/null || true"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        last_fetched = marker_proc.stdout.strip()
+    def write(self, relative: str, text: str) -> None:
+        command = f"printf '%s\\n' '{text}' > {self.dir}/{relative}"
+        self.runner(["ssh", *self.opts, self.target, command], check=True)
 
-        if last_fetched == finished_at:
-            log(f"Workday unchanged ({finished_at}); skipping download.")
-            write_jobs(out / "jobs.jsonl.gz", [])
-            result: dict[str, Any] = {
-                "name": "workday-csc",
-                "kind": "workday",
-                "jobs": 0,
-                "seconds": round(time.monotonic() - started),
-                "budget_seconds": None,
-                "stats": {"workday_skipped_unchanged": 1},
-                "failures": [],
-            }
-            write_json(out / "result.json", result)
-            return result
+    def copy(self, relative: str, local: Path) -> None:
+        self.runner(
+            ["scp", *self.opts, f"{self.target}:{self.dir}/{relative}", str(local)], check=True
+        )
 
-        runner(
-            ["scp", *ssh_opts, f"{target}:{workday_dir}/jobs.jsonl.gz", str(out / "jobs.jsonl.gz")],
-            check=True,
-        )
-        runner(
-            [
-                "ssh",
-                *ssh_opts,
-                target,
-                f"printf '%s\\n' '{finished_at}' > {workday_dir}/last_fetched.txt",
-            ],
-            check=True,
-        )
-        failures = [f"ATS board failed: {item}" for item in csc.get("failed_boards", [])]
-        result = {
-            "name": "workday-csc",
-            "kind": "workday",
-            "jobs": int(csc.get("jobs_collected", 0)),
-            "seconds": round(time.monotonic() - started),
-            "budget_seconds": None,
-            "stats": {
-                "boards_ok": int(csc.get("boards_ok", 0)),
-                "boards_missing": int(csc.get("boards_missing", 0)),
-                "boards_failed": int(csc.get("boards_failed", 0)),
-                "boards_skipped_deadline": int(csc.get("boards_skipped_deadline", 0)),
-                "rate_limited": int(csc.get("rate_limit_cooldowns", 0)),
+
+def _jsonl(text: str) -> list[dict[str, Any]]:
+    rows = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            log(f"Ignoring a malformed CSC index line: {line[:200]}", "WARN")
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def pending_packages(index_text: str, acknowledged: str) -> list[dict[str, Any]]:
+    """Indexed packages newer than the last published run_id, oldest first.
+
+    ``run_id`` is a local ``YYYY-MM-DD_HH-MM-SS`` stamp, so string order is time order.
+    A package file without an index line is incomplete and never listed here.
+    """
+    latest: dict[str, dict[str, Any]] = {}
+    for row in _jsonl(index_text):
+        run_id = str(row.get("run_id") or "")
+        if run_id and row.get("file") and run_id > acknowledged:
+            latest[run_id] = row
+    return [latest[run_id] for run_id in sorted(latest)]
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _age_hours(finished_at: str | None, now: datetime) -> float | None:
+    if not finished_at:
+        return None
+    try:
+        stamp = datetime.fromisoformat(finished_at)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=UTC)
+    return round((now - stamp).total_seconds() / 3600, 1)
+
+
+def workday_run_stats(csc: dict[str, Any]) -> dict[str, int]:
+    """Counters of one CSC run (``result.json`` schema 2) under the ops report's names."""
+    boards = csc.get("boards") or {}
+    skipped = {key: int(value or 0) for key, value in (boards.get("skipped") or {}).items()}
+    http = csc.get("http") or {}
+    stats = {
+        "ats_boards": int(boards.get("total") or 0),
+        "ats_boards_ok": int(boards.get("ok") or 0),
+        "ats_boards_failed": int(boards.get("failed") or 0),
+        "ats_boards_missing": int(boards.get("missing") or 0),
+        "ats_boards_skipped": sum(skipped.values()),
+        "ats_rate_limited": int(http.get("rate_limited") or 0),
+        "workday_cloudflare_challenges": int(http.get("cloudflare_challenges") or 0),
+    }
+    stats.update({f"ats_boards_skipped_{reason}": n for reason, n in skipped.items() if n})
+    return stats
+
+
+def fetch_workday_from_csc(
+    out: Path,
+    *,
+    remote_dir: str | None = None,
+    runner: Any = subprocess.run,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Download every CSC Workday package not yet published, check it and merge it.
+
+    Reads ``packages/index.jsonl`` and fetches each package whose ``run_id`` is newer
+    than ``published_run_id.txt``; that marker moves only in ``ack-workday``, after
+    ``publish`` succeeded, so a failed run fetches the same packages again. A
+    SimplifyJobs gap-fill job can arrive twice (first without, then with its JD): the
+    record with the longer description wins. Holds no database or R2 secrets.
+    """
+    started = time.monotonic()
+    now = now or datetime.now(UTC)
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="csc-ssh-") as tmpdir:
+        csc = _CscSession(tmpdir, runner, remote_dir)
+        acknowledged = csc.read(ACK_FILE).strip()
+        packages = pending_packages(csc.read("packages/index.jsonl"), acknowledged)
+        result_text = csc.read("result.json").strip()
+        latest_run = json.loads(result_text) if result_text else {}
+        attempts = _jsonl(csc.read("history/runs.jsonl", tail=1))
+        latest_attempt = attempts[-1] if attempts else {}
+
+        best: dict[str, NormalizedJob] = {}
+        package_dir = out / "packages"
+        package_dir.mkdir(exist_ok=True)
+        for entry in packages:
+            local = package_dir / Path(str(entry["file"])).name
+            csc.copy(str(entry["file"]), local)
+            digest = _sha256(local)
+            if entry.get("sha256") and digest != entry["sha256"]:
+                raise RuntimeError(
+                    f"Workday package {entry['file']} sha256 {digest} does not match the index"
+                )
+            for job in read_jobs(local):
+                current = best.get(job.source_fingerprint)
+                if current is None or _record_score(job) >= _record_score(current):
+                    best[job.source_fingerprint] = job
+    jobs = sorted(best.values(), key=lambda job: job.source_fingerprint)
+    write_jobs(out / "jobs.jsonl.gz", jobs)
+
+    run_ids = [str(entry["run_id"]) for entry in packages]
+    # The run's board / HTTP counters are reported once: by the fetch that ingests
+    # its package. A later no-op fetch reports only freshness.
+    reported = latest_run if latest_run.get("run_id") in run_ids else {}
+    needs_attention = bool(latest_attempt.get("needs_attention", latest_run.get("needs_attention")))
+    age = _age_hours(latest_run.get("finished_at"), now)
+    stats: dict[str, int] = {
+        **(workday_run_stats(reported) if reported else {}),
+        "workday_package_count": len(packages),
+        "workday_new_jobs": len(jobs),
+        "workday_needs_attention": int(needs_attention),
+    }
+    failed_boards = [
+        {"board": str(item.get("board")), "error": str(item.get("error"))}
+        for item in (reported.get("failed_boards") or [])
+        if isinstance(item, dict)
+    ]
+    result: dict[str, Any] = {
+        "name": WORKDAY_SHARD,
+        "kind": "workday",
+        "jobs": len(jobs),
+        # The CSC run's own duration; the SCP time says nothing about collection.
+        "seconds": reported.get("duration_seconds"),
+        "stats": stats,
+        "failures": [],
+        "failed_boards": failed_boards[:FAILED_BOARD_SAMPLES],
+        "csc": {
+            "packages": run_ids,
+            "acknowledged_run_id": acknowledged or None,
+            "run_id": latest_run.get("run_id"),
+            "mode": latest_run.get("mode"),
+            "status": latest_run.get("status"),
+            "abort_reason": (latest_run.get("abort") or {}).get("reason"),
+            "finished_at": latest_run.get("finished_at"),
+            "age_hours": age,
+            "needs_attention": needs_attention,
+            "latest_attempt": {
+                key: latest_attempt.get(key)
+                for key in ("run_id", "status", "finished_at", "abort_reason", "error")
             },
-            "failures": failures,
-        }
-        write_json(out / "result.json", result)
-        log(f"Fetched Workday from CSC ({finished_at}): {result['jobs']} jobs.")
-        return result
+            "statuses": {str(e["run_id"]): e.get("status") for e in packages},
+            "fetch_seconds": round(time.monotonic() - started),
+        },
+    }
+    write_json(out / "result.json", result)
+    log(
+        f"Fetched {len(packages)} Workday packages from CSC ({', '.join(run_ids) or 'none new'}): "
+        f"{len(jobs)} jobs; last CSC run {latest_run.get('run_id')} "
+        f"{latest_run.get('status')}, {age} h old"
+    )
+    return result
+
+
+def acknowledge_workday(root: Path, *, runner: Any = subprocess.run) -> str | None:
+    """``ack-workday`` job: after ``publish`` succeeded, mark the fetched packages published."""
+    result_path = next(
+        (p for p in sorted(root.rglob("result.json")) if read_json(p).get("name") == WORKDAY_SHARD),
+        None,
+    )
+    if result_path is None:
+        log("No Workday fetch artifact; nothing to acknowledge.")
+        return None
+    packages = (read_json(result_path).get("csc") or {}).get("packages") or []
+    if not packages:
+        log("No new Workday packages were published; marker unchanged.")
+        return None
+    newest = max(packages)
+    with tempfile.TemporaryDirectory(prefix="csc-ssh-") as tmpdir:
+        csc = _CscSession(tmpdir, runner, None)
+        current = csc.read(ACK_FILE).strip()
+        if current >= newest:
+            log(f"CSC marker already at {current}; not moving it back to {newest}.")
+            return current
+        csc.write(ACK_FILE, newest)
+    log(f"Acknowledged Workday packages up to {newest}.")
+    return newest
 
 
 # --------------------------------------------------------------------------- CLI
@@ -742,6 +886,7 @@ def main(argv: list[str]) -> int:
     sub.add_parser("plan").add_argument("out", type=Path)
     sub.add_parser("discover").add_argument("out", type=Path)
     sub.add_parser("fetch-workday").add_argument("out", type=Path)
+    sub.add_parser("ack-workday").add_argument("artifacts", type=Path)
     merge_parser = sub.add_parser("merge")
     merge_parser.add_argument("artifacts", type=Path)
     merge_parser.add_argument("out", type=Path)
@@ -766,6 +911,8 @@ def main(argv: list[str]) -> int:
         discover(args.out)
     elif args.command == "fetch-workday":
         fetch_workday_from_csc(args.out)
+    elif args.command == "ack-workday":
+        acknowledge_workday(args.artifacts)
     elif args.command == "merge":
         merge(args.artifacts, args.out)
     elif args.command == "gap-fill":
