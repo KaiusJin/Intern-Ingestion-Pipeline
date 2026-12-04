@@ -17,6 +17,10 @@ _INTERN_SQL = (
 )
 
 
+class StapplyUnavailableError(RuntimeError):
+    """The Stapply dataset could not be read (moved, offline, or malformed)."""
+
+
 @dataclass
 class StapplyCollection:
     boards: list[Board]
@@ -42,6 +46,8 @@ def fetch_stapply_workday_rows(
         cursor = connection.execute(sql, [source, *countries, _INTERN_SQL])
         names = [column[0] for column in cursor.description]
         return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+    except duckdb.Error as exc:
+        raise StapplyUnavailableError(f"{type(exc).__name__}: {exc}") from exc
     finally:
         connection.close()
 
