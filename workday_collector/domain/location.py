@@ -34,7 +34,9 @@ _CA_GEONAMES_ADMIN1 = {
     "14": "NU",
 }
 
-_REMOTE_RE = re.compile(r"\b(?:remote|worldwide|work from home|wfh|anywhere)\b", re.I)
+_REMOTE_RE = re.compile(
+    r"\b(?:remote|worldwide|work from home|wfh|anywhere)\b", re.IGNORECASE
+)
 _ALT_SPLIT_RE = re.compile(r"\s*[-/()]\s*")
 
 # Common North American metro areas -> (country_code, region_code, display_name).
@@ -62,7 +64,9 @@ AREA_DEFINITIONS: dict[str, tuple[str, str, str]] = {
 
 def _strip_accents(value: str) -> str:
     return "".join(
-        ch for ch in unicodedata.normalize("NFKD", value) if not unicodedata.combining(ch)
+        ch
+        for ch in unicodedata.normalize("NFKD", value)
+        if not unicodedata.combining(ch)
     )
 
 
@@ -108,7 +112,9 @@ def _load_country_index() -> tuple[dict[str, str], dict[str, str]]:
 COUNTRY_NAMES, COUNTRY_ALIASES = _load_country_index()
 
 
-def _load_region_index() -> tuple[dict[tuple[str, str], str], dict[str, list[_Candidate]]]:
+def _load_region_index() -> tuple[
+    dict[tuple[str, str], str], dict[str, list[_Candidate]]
+]:
     names: dict[tuple[str, str], str] = {}
     by_key: dict[str, list[_Candidate]] = {}
 
@@ -174,7 +180,9 @@ def _load_city_index() -> dict[str, list[_Candidate]]:
 
     # Fold common metro areas directly into the city index.
     for key, (cc, rc, display) in AREA_DEFINITIONS.items():
-        index.setdefault(key, []).append(_Candidate("city", cc, rc, display, population=1_000_000))
+        index.setdefault(key, []).append(
+            _Candidate("city", cc, rc, display, population=1_000_000)
+        )
 
     for items in index.values():
         items.sort(key=lambda c: (not c.is_alias, c.population), reverse=True)
@@ -233,7 +241,9 @@ def _fuzzy_candidates(key: str) -> list[_Candidate]:
     )
     if match is not None and DamerauLevenshtein.distance(key, match[0]) <= 2:
         return [
-            _Candidate(c.kind, c.country_code, c.region_code, c.name, c.population, fuzzy=True)
+            _Candidate(
+                c.kind, c.country_code, c.region_code, c.name, c.population, fuzzy=True
+            )
             for c in _exact_candidates(match[0])
         ]
 
@@ -244,9 +254,14 @@ def _fuzzy_candidates(key: str) -> list[_Candidate]:
         score_cutoff=0.84,
     )
     max_dist = 1 if len(key) <= 7 else 2
-    if city_match is not None and DamerauLevenshtein.distance(key, city_match[0]) <= max_dist:
+    if (
+        city_match is not None
+        and DamerauLevenshtein.distance(key, city_match[0]) <= max_dist
+    ):
         return [
-            _Candidate(c.kind, c.country_code, c.region_code, c.name, c.population, fuzzy=True)
+            _Candidate(
+                c.kind, c.country_code, c.region_code, c.name, c.population, fuzzy=True
+            )
             for c in _exact_candidates(city_match[0])
             if c.kind == "city"
         ]
@@ -274,7 +289,9 @@ def _resolve_tokens(
 ) -> tuple[str | None, str | None, str | None]:
     """Resolve (city, region_code, country_code) globally across all tokens."""
     token_cands = [_candidates_for_token(part) for part in parts]
-    anchor_country = COUNTRY_ALIASES.get(_norm_key(known_country)) if known_country else None
+    anchor_country = (
+        COUNTRY_ALIASES.get(_norm_key(known_country)) if known_country else None
+    )
 
     hypotheses: set[tuple[str, str | None]] = set()
     for cands in token_cands:
@@ -286,7 +303,9 @@ def _resolve_tokens(
     if not hypotheses:
         return _strip_accents(parts[0]), None, anchor_country
 
-    def score(hyp: tuple[str, str | None]) -> tuple[int, int, int, int, int, int, int, int]:
+    def score(
+        hyp: tuple[str, str | None],
+    ) -> tuple[int, int, int, int, int, int, int, int]:
         h_country, h_region = hyp
         matched = exact = primary = anchors = explicit_region_hits = max_pop = 0
         for cands in token_cands:
@@ -335,7 +354,9 @@ def _resolve_tokens(
         elif cities and region_or_country and city is None:
             # Prefer city role only when another token already supplies the region.
             other_has_region = any(
-                c.kind == "region" and c.country_code == best_country and c.region_code == best_region
+                c.kind == "region"
+                and c.country_code == best_country
+                and c.region_code == best_region
                 for other_idx, other_cands in enumerate(token_cands)
                 if other_idx != idx
                 for c in other_cands
@@ -358,7 +379,9 @@ def parse_location(value: str | None, *, known_country: str | None = None) -> Lo
 
     parts = [part.strip() for part in raw.split(",") if part.strip()]
     if len(parts) == 1 and not _exact_candidates(_norm_key(parts[0])):
-        alt_parts = [part.strip() for part in _ALT_SPLIT_RE.split(parts[0]) if part.strip()]
+        alt_parts = [
+            part.strip() for part in _ALT_SPLIT_RE.split(parts[0]) if part.strip()
+        ]
         if len(alt_parts) > 1:
             parts = alt_parts
     if not parts:
@@ -374,7 +397,9 @@ def parse_location(value: str | None, *, known_country: str | None = None) -> Lo
     )
 
 
-def format_location_display(location: Location, fallback: str | None = None) -> str | None:
+def format_location_display(
+    location: Location, fallback: str | None = None
+) -> str | None:
     """Format an already-parsed Location into one user-facing display string."""
     if location.normalized == "remote":
         return "Remote"
@@ -384,7 +409,9 @@ def format_location_display(location: Location, fallback: str | None = None) -> 
             if (location.country_code and location.region_code)
             else None
         )
-        country_name = COUNTRY_NAMES.get(location.country_code) if location.country_code else None
+        country_name = (
+            COUNTRY_NAMES.get(location.country_code) if location.country_code else None
+        )
         parts = [
             location.city,
             region_name or location.region_code,
@@ -394,9 +421,13 @@ def format_location_display(location: Location, fallback: str | None = None) -> 
     return fallback or location.city
 
 
-def clean_location_display(value: str | None, *, known_country: str | None = None) -> str | None:
+def clean_location_display(
+    value: str | None, *, known_country: str | None = None
+) -> str | None:
     """Return one user-facing spelling for a raw job location."""
     if not value or not value.strip():
         return None
     raw = value.strip()
-    return format_location_display(parse_location(raw, known_country=known_country), fallback=raw)
+    return format_location_display(
+        parse_location(raw, known_country=known_country), fallback=raw
+    )

@@ -22,13 +22,13 @@ CS_TITLE = re.compile(
     r"algorithm|compiler|robot\w*|autonom\w*|perception|reinforcement|neural|"
     r"forward deployed|solutions engineer|business intelligence|\bgis\b|automation|"
     r"information (?:technology|systems)|\bit\b",
-    re.I,
+    re.IGNORECASE,
 )
 # Weak signals count unless a non-CS keyword is present.
 WEAK_CS_TITLE = re.compile(
     r"research\w*|scientist|science|technolog\w*|analyst|applied|model\w*|simulation|digital|"
     r"\bphd\b",
-    re.I,
+    re.IGNORECASE,
 )
 NON_CS_TITLE = re.compile(
     r"mechanical|civil|chemical|structural|electrical|hardware|\bfpga\b|\basic\b|analog|"
@@ -37,17 +37,17 @@ NON_CS_TITLE = re.compile(
     r"process engineer|industrial|environmental|nuclear|aerospace engineer|thermal|cryogenic|"
     r"spacecraft|propulsion|avionics|economics|consulting|investment|project manag|"
     r"\bbusiness analyst",
-    re.I,
+    re.IGNORECASE,
 )
 ALWAYS_REJECT_TITLE = re.compile(
     r"recruit|accounting|\blegal\b|\bmba\b|graphic design|investment banking|human resources|"
     r"\bhr\b|paralegal|nurs(?:e|ing)",
-    re.I,
+    re.IGNORECASE,
 )
 INTERN_TITLE = re.compile(
     r"\b(?:intern|interns|internship|co-?op|coop|student|studentship|apprentice\w*|fellows?|"
     r"fellowship|placement|resident|residency|trainee|summer analyst)\b",
-    re.I,
+    re.IGNORECASE,
 )
 
 _SPLIT = re.compile(r"[;|/\n]| or | and |·")

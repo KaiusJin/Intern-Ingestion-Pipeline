@@ -12,12 +12,12 @@ PROVIDERS = ("workday",)
 
 _WORKDAY_JOBS = re.compile(
     r"https?://([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[a-z]{2}/)?([A-Za-z0-9_-]+)",
-    re.I,
+    re.IGNORECASE,
 )
 _WORKDAY_SITE = re.compile(
     r"https?://(wd\d+)\.myworkdaysite\.com/(?:[a-z]{2}-[a-z]{2}/)?recruiting/([A-Za-z0-9_-]+)/"
     r"([A-Za-z0-9_-]+)",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -72,5 +72,7 @@ def load_boards(path: Path) -> list[Board]:
         provider = str(row.get("provider", "")).strip().lower()
         token = str(row.get("token", "")).strip()
         if provider in PROVIDERS and token:
-            boards.append(Board(provider, token, (row.get("company") or "").strip() or None))
+            boards.append(
+                Board(provider, token, (row.get("company") or "").strip() or None)
+            )
     return merge_boards(boards)
