@@ -11,8 +11,9 @@ Escalation, from mildest to hardest:
 2. A request that is still throttled after its retries trips its pod's breaker: the
    pod pauses ``POD_COOLDOWN_SECONDS``; on the second trip its remaining boards are
    abandoned for this run.
-3. A Cloudflare challenge / block page also retries the request, after a long
-   pause; the ``CLOUDFLARE_CHALLENGE_ABORT``-th (10th) one in a run aborts the run.
+3. A Cloudflare challenge / block page is retried up to ``CLOUDFLARE_BOARD_MAX_CHALLENGES``
+   (20) times on that board; reaching the limit skips that board (``skipped_cloudflare``)
+   and the pod moves on to the next board instead of aborting the whole run.
 4. An aborted run writes a backoff state file so the next cron run starts slower
    or, after repeated aborts, skips its turn (see ``history.py``).
 """
@@ -36,8 +37,8 @@ TRANSIENT_BACKOFF_SECONDS = (3, 10, 30)
 RATE_LIMIT_BACKOFF_SECONDS = (15, 30, 60, 90, 120, 180, 240, 300, 300, 300)
 # A throttled request (429 or challenge) is retried this many times.
 RATE_LIMIT_MAX_RETRIES = 10
-# Pause after the n-th Cloudflare challenge of the run.
-CLOUDFLARE_BACKOFF_SECONDS = (60, 120, 300, 600, 900)
+# Pause after the n-th Cloudflare challenge on a board.
+CLOUDFLARE_BACKOFF_SECONDS = (5, 10, 15, 20, 30)
 # Retry-After beyond this means "come back much later": give up on the pod for this run.
 RETRY_AFTER_GIVE_UP_SECONDS = 600
 
@@ -45,8 +46,8 @@ RETRY_AFTER_GIVE_UP_SECONDS = 600
 POD_COOLDOWN_SECONDS = 900
 POD_MAX_TRIPS = 2
 
-# Run-wide give-up.
-CLOUDFLARE_CHALLENGE_ABORT = 10
+# Per-board give-up on Cloudflare challenge / block.
+CLOUDFLARE_BOARD_MAX_CHALLENGES = 20
 
 # Pacing defaults (requests per second, for the whole process).
 DEFAULT_MAX_RPS = 2.0
@@ -75,6 +76,10 @@ class BoardFetchError(RuntimeError):
 
 class RateLimitedError(BoardFetchError):
     """A request stayed rate-limited after its retries; the board can be retried later."""
+
+
+class CloudflareChallengeError(BoardFetchError):
+    """A board hit too many Cloudflare challenges; skip this board and continue."""
 
 
 class PodAbandonedError(BoardFetchError):
@@ -180,19 +185,13 @@ class RunGuard:
             self._sleep(seconds)
 
     def observe(self, kind: str) -> int:
-        """Feed every completed request; returns the run's challenge count so far.
-
-        The ``CLOUDFLARE_CHALLENGE_ABORT``-th challenge aborts the run.
-        """
+        """Feed every completed request; returns the run's challenge count so far."""
         with self._lock:
             if kind in {"rate_limited", "cf_block", "cf_challenge"}:
                 self.total_throttled += 1
             if kind in {"cf_challenge", "cf_block"}:
                 self.cf_challenges += 1
-            cf = self.cf_challenges
-        if kind in {"cf_challenge", "cf_block"} and cf >= CLOUDFLARE_CHALLENGE_ABORT:
-            self.abort("cloudflare", f"{cf} Cloudflare challenge/block responses")
-        return cf
+            return self.cf_challenges
 
 
 class GlobalLimiter:

@@ -343,6 +343,8 @@ def fill_simplify_workday_gaps(
             stats["descriptions_skipped_aborted"] += 1
             final = False
         else:
+            if hasattr(client, "reset_board"):
+                client.reset_board()
             try:
                 detail = client(cxs_url)
             except BoardFetchError as exc:
@@ -582,7 +584,8 @@ def run_workday_collection(
         }
         throttled_out = collected.aborted == "cloudflare" or (
             bool(boards)
-            and skipped["rate_limited"] / len(boards) >= THROTTLED_OUT_SHARE
+            and (skipped["rate_limited"] + skipped["cloudflare"]) / len(boards)
+            >= THROTTLED_OUT_SHARE
         )
         polled = int(stats.get("boards_ok", 0)) + int(stats.get("boards_missing", 0))
         failed_share = int(stats.get("boards_failed", 0)) / len(boards) if boards else 0

@@ -28,13 +28,13 @@ from workday_collector.ops import HttpMetrics, latency_summary
 from workday_collector.providers import fetch_workday
 from workday_collector.seen import SeenStore, posting_id
 from workday_collector.throttle import (
-    CLOUDFLARE_CHALLENGE_ABORT,
+    CLOUDFLARE_BOARD_MAX_CHALLENGES,
     RATE_LIMIT_MAX_RETRIES,
+    CloudflareChallengeError,
     GlobalLimiter,
     PodAbandonedError,
     PodBreaker,
     RateLimitedError,
-    RunAbortedError,
     RunGuard,
     classify_response,
 )
@@ -175,15 +175,16 @@ def test_long_retry_after_abandons_pod() -> None:
     assert session.calls == 1
 
 
-def test_challenges_are_retried_and_the_tenth_aborts_the_run() -> None:
+def test_challenges_are_retried_and_the_twentieth_skips_the_board() -> None:
     clock = FakeClock()
     guard = RunGuard(clock=clock, sleep=clock.sleep)
     session = ScriptedSession([], default=challenge())
     client = make_client(session, clock, guard=guard)
-    with pytest.raises(RunAbortedError):
+    with pytest.raises(CloudflareChallengeError):
         client("https://acme.wd1.myworkdayjobs.com/x")
-    assert session.calls == CLOUDFLARE_CHALLENGE_ABORT == 10
-    assert guard.aborted and guard.reason == "cloudflare"
+    assert session.calls == CLOUDFLARE_BOARD_MAX_CHALLENGES == 20
+    assert not guard.aborted
+    assert guard.cf_challenges == 20
 
 
 def test_challenge_then_success_recovers() -> None:
@@ -222,26 +223,29 @@ def _boards(n: int, pod: str = "wd1") -> list[Board]:
     ]
 
 
-def test_collect_aborts_after_ten_challenges_and_skips_rest() -> None:
+def test_collect_skips_challenged_board_and_continues_rest() -> None:
     clock = FakeClock()
     sessions: list[ScriptedSession] = []
 
     def factory() -> ScriptedSession:
-        sessions.append(ScriptedSession([], default=challenge()))
+        # First board hits 20 challenges and is skipped; second board succeeds.
+        responses = [challenge()] * CLOUDFLARE_BOARD_MAX_CHALLENGES
+        sessions.append(ScriptedSession(responses))
         return sessions[-1]
 
     result = collect_ats_jobs(
-        _boards(20, "wd1") + _boards(20, "wd5"),
+        _boards(2, "wd1"),
         session_factory=factory,
         sleep=clock.sleep,
         clock=clock,
         rotation_seed=1,
         config=CollectorConfig(max_rps=100, pod_min_interval=0, max_concurrent_pods=1),
     )
-    assert result.aborted == "cloudflare"
-    assert sum(s.calls for s in sessions) == CLOUDFLARE_CHALLENGE_ABORT
-    assert result.stats["boards_skipped_cloudflare"] == 40
-    assert len(result.board_records) == 40
+    assert result.aborted is None
+    assert result.stats["boards_skipped_cloudflare"] == 1
+    assert result.stats["boards_ok"] == 1
+    assert sum(s.calls for s in sessions) == CLOUDFLARE_BOARD_MAX_CHALLENGES + 2
+    assert len(result.board_records) == 2
 
 
 def test_collect_records_per_board_and_pod_metrics() -> None:

@@ -29,7 +29,7 @@ from workday_collector.ops import HttpMetrics, ResourceSampler, human_bytes
 from workday_collector.providers import BoardResult, fetch_workday
 from workday_collector.throttle import (
     CLOUDFLARE_BACKOFF_SECONDS,
-    CLOUDFLARE_CHALLENGE_ABORT,
+    CLOUDFLARE_BOARD_MAX_CHALLENGES,
     DEFAULT_MAX_RPS,
     POD_MIN_INTERVAL_SECONDS,
     RATE_LIMIT_BACKOFF_SECONDS,
@@ -37,6 +37,7 @@ from workday_collector.throttle import (
     RETRY_AFTER_GIVE_UP_SECONDS,
     TRANSIENT_BACKOFF_SECONDS,
     BoardFetchError,
+    CloudflareChallengeError,
     GlobalLimiter,
     PodAbandonedError,
     PodBreaker,
@@ -173,6 +174,10 @@ class HttpClient:
         self.rng = rng or random.Random()
         self._last = -1e9
         self.requests = 0
+        self.board_challenges = 0
+
+    def reset_board(self) -> None:
+        self.board_challenges = 0
 
     def _bump(self, key: str) -> None:
         with self.stats_lock:
@@ -309,9 +314,9 @@ class HttpClient:
 
             if kind in {"cf_challenge", "cf_block", "rate_limited"}:
                 self.limiter.on_throttle()
-                self.breaker.on_throttle()
                 retry_after = parse_retry_after(headers.get("Retry-After"))
                 if kind == "rate_limited":
+                    self.breaker.on_throttle()
                     self._bump("rate_limited")
                     ladder = RATE_LIMIT_BACKOFF_SECONDS
                     cooldown = (
@@ -319,71 +324,93 @@ class HttpClient:
                         if retry_after is not None
                         else ladder[min(throttled, len(ladder) - 1)]
                     )
-                else:
-                    self._bump("cloudflare_challenges")
-                    ladder = CLOUDFLARE_BACKOFF_SECONDS
-                    cooldown = max(
-                        retry_after or 0, ladder[min(challenges - 1, len(ladder) - 1)]
-                    )
-                if challenges >= CLOUDFLARE_CHALLENGE_ABORT and kind != "rate_limited":
-                    self._event(ctx, action="abort_run")
-                    self.log(
-                        f"{self.pod}: Cloudflare {kind} #{challenges}/"
-                        f"{CLOUDFLARE_CHALLENGE_ABORT} (HTTP {status}, cf-ray="
-                        f"{headers.get('cf-ray', '-')}) on {url}; aborting the run",
-                        "ERROR",
-                    )
-                    self.guard.check()
-                if (
-                    retry_after is not None
-                    and retry_after > RETRY_AFTER_GIVE_UP_SECONDS
-                ):
-                    self.breaker.abandon()
-                    self._event(ctx, action="abandon_pod")
-                    self.log(
-                        f"{self.pod}: HTTP {status} with Retry-After={retry_after:.0f}s on "
-                        f"{url}; giving up on this pod for this run",
-                        "WARN",
-                    )
-                    raise PodAbandonedError(
-                        f"HTTP {status} Retry-After {retry_after:.0f}s"
-                    )
-                if throttled >= RATE_LIMIT_MAX_RETRIES:
-                    self.breaker.on_exhausted(self.clock())
-                    abandoned = self.breaker.state == "abandoned"
-                    self._event(
-                        ctx,
-                        action="abandon_pod" if abandoned else "defer_board_pause_pod",
-                    )
-                    self.log(
-                        f"{self.pod}: HTTP {status} still after {RATE_LIMIT_MAX_RETRIES} "
-                        f"retries on {url}; "
-                        + (
-                            "abandoning the pod's remaining boards"
+                    if (
+                        retry_after is not None
+                        and retry_after > RETRY_AFTER_GIVE_UP_SECONDS
+                    ):
+                        self.breaker.abandon()
+                        self._event(ctx, action="abandon_pod")
+                        self.log(
+                            f"{self.pod}: HTTP {status} with Retry-After={retry_after:.0f}s on "
+                            f"{url}; giving up on this pod for this run",
+                            "WARN",
+                        )
+                        raise PodAbandonedError(
+                            f"HTTP {status} Retry-After {retry_after:.0f}s"
+                        )
+                    if throttled >= RATE_LIMIT_MAX_RETRIES:
+                        self.breaker.on_exhausted(self.clock())
+                        abandoned = self.breaker.state == "abandoned"
+                        self._event(
+                            ctx,
+                            action="abandon_pod"
                             if abandoned
-                            else "deferring the board, pausing the pod "
-                            f"(trip {self.breaker.trips})"
-                        ),
+                            else "defer_board_pause_pod",
+                        )
+                        self.log(
+                            f"{self.pod}: HTTP {status} still after {RATE_LIMIT_MAX_RETRIES} "
+                            f"retries on {url}; "
+                            + (
+                                "abandoning the pod's remaining boards"
+                                if abandoned
+                                else "deferring the board, pausing the pod "
+                                f"(trip {self.breaker.trips})"
+                            ),
+                            "WARN",
+                        )
+                        if abandoned:
+                            raise PodAbandonedError(
+                                "pod breaker exhausted (repeated 429s)"
+                            )
+                        raise RateLimitedError(
+                            f"HTTP {status} after {throttled + 1} attempts"
+                        )
+                    throttled += 1
+                    wait = cooldown * _jitter(self.rng, 0.9, 1.3)
+                    if retry_after is not None:
+                        # Never come back before the server said we may; jitter only adds.
+                        wait = max(wait, retry_after * _jitter(self.rng, 1.0, 1.2))
+                    self._event(ctx, wait, "retry")
+                    self.log(
+                        f"{self.pod}: HTTP 429 (HTTP {status}) retry "
+                        f"{throttled}/{RATE_LIMIT_MAX_RETRIES} in {wait:.0f}s"
+                        f" | Retry-After={headers.get('Retry-After', '-')} "
+                        f"cf-ray={headers.get('cf-ray', '-')} rps={self.limiter.rps:.2f} | {url}",
                         "WARN",
                     )
-                    if abandoned:
-                        raise PodAbandonedError("pod breaker exhausted (repeated 429s)")
-                    raise RateLimitedError(
-                        f"HTTP {status} after {throttled + 1} attempts"
+                    self.guard.pause(wait)
+                    continue
+
+                self._bump("cloudflare_challenges")
+                self.board_challenges += 1
+                if self.board_challenges >= CLOUDFLARE_BOARD_MAX_CHALLENGES:
+                    self._event(ctx, action="skip_board")
+                    self.log(
+                        f"{self.pod}: Cloudflare {kind} "
+                        f"{self.board_challenges}/{CLOUDFLARE_BOARD_MAX_CHALLENGES} "
+                        f"(HTTP {status}, cf-ray={headers.get('cf-ray', '-')}) on {url}; "
+                        "skipping this board",
+                        "WARN",
                     )
-                throttled += 1
+                    raise CloudflareChallengeError(
+                        f"Cloudflare {kind} {self.board_challenges}/"
+                        f"{CLOUDFLARE_BOARD_MAX_CHALLENGES} (HTTP {status})"
+                    )
+                ladder = CLOUDFLARE_BACKOFF_SECONDS
+                cooldown = max(
+                    retry_after or 0,
+                    ladder[min(self.board_challenges - 1, len(ladder) - 1)],
+                )
                 wait = cooldown * _jitter(self.rng, 0.9, 1.3)
                 if retry_after is not None:
-                    # Never come back before the server said we may; jitter only adds.
                     wait = max(wait, retry_after * _jitter(self.rng, 1.0, 1.2))
                 self._event(ctx, wait, "retry")
                 self.log(
-                    f"{self.pod}: {'HTTP 429' if kind == 'rate_limited' else 'Cloudflare ' + kind}"
-                    f" (HTTP {status}) retry {throttled}/{RATE_LIMIT_MAX_RETRIES} in {wait:.0f}s"
-                    f" | challenges {challenges}/{CLOUDFLARE_CHALLENGE_ABORT}"
-                    f" | Retry-After={headers.get('Retry-After', '-')} "
+                    f"{self.pod}: Cloudflare {kind} (HTTP {status}) board retry "
+                    f"{self.board_challenges}/{CLOUDFLARE_BOARD_MAX_CHALLENGES} in {wait:.0f}s"
+                    f" | run_cf={challenges} Retry-After={headers.get('Retry-After', '-')} "
                     f"cf-ray={headers.get('cf-ray', '-')} rps={self.limiter.rps:.2f} | {url}",
-                    "WARN" if kind == "rate_limited" else "ERROR",
+                    "WARN",
                 )
                 self.guard.pause(wait)
                 continue
@@ -693,8 +720,12 @@ def collect_ats_jobs(
                 ) -> dict[str, Any]:
                     return {"elapsed": clock() - t0, "requests": client.requests - n0}
 
+                client.reset_board()
                 try:
                     outcome = fetch_workday(board, client, seen, full=full)
+                except CloudflareChallengeError:
+                    record(board, key, "skipped_cloudflare", **spent())
+                    continue
                 except RateLimitedError as exc:
                     if board in retried:
                         record(board, key, "failed", error=exc, **spent())
