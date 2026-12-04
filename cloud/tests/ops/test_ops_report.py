@@ -250,6 +250,7 @@ def _budget_report():
         "feed": {"snapshot_jobs": 10},
         "query_stats": {
             "ats_boards": 1000,
+            "ats_boards_skipped": 400,
             "ats_boards_skipped_deadline": 400,
             "simplify_detail_requested": 100,
             "simplify_detail_found": 30,
@@ -257,10 +258,14 @@ def _budget_report():
         },
         "monitor": {
             "shards": {
-                "workday-wd1": {
+                "boards": {
                     "seconds": 5400,
                     "budget_seconds": 5400,
-                    "stats": {"ats_boards": 500, "ats_boards_skipped_deadline": 400},
+                    "stats": {
+                        "ats_boards": 500,
+                        "ats_boards_skipped": 400,
+                        "ats_boards_skipped_deadline": 400,
+                    },
                 },
                 "indeed": {"seconds": 3, "budget_seconds": None, "stats": {}},
             }
@@ -271,11 +276,71 @@ def _budget_report():
 def test_assess_flags_a_green_run_that_skipped_boards():
     checks = assess(_budget_report())
     assert checks[0]["level"] == "error"
-    assert "400 of 1,000 ATS boards (40%)" in checks[0]["message"]
-    assert checks[0]["detail"] == ["workday-wd1: 400/500 boards skipped after 5,400 s"]
+    assert "400 of 1,000 ATS boards (40%) were never polled (400 deadline)" in checks[0]["message"]
+    assert checks[0]["detail"] == ["boards: 400/500 boards skipped after 5,400 s"]
     messages = [c["message"] for c in checks]
     assert "1 shards stopped at their time budget" in messages
     assert any("30 of 100 gap-fill jobs" in m for m in messages)
+
+
+def _workday_report(**csc):
+    block = {
+        "packages": ["2026-12-03_00-00-00"],
+        "run_id": "2026-12-03_00-00-00",
+        "mode": "incremental",
+        "status": "ok",
+        "abort_reason": None,
+        "age_hours": 12.0,
+        "needs_attention": False,
+        "latest_attempt": {"run_id": "2026-12-03_00-00-00", "status": "ok"},
+        **csc,
+    }
+    return {
+        "status": "success",
+        "feed": {"snapshot_jobs": 1},
+        "query_stats": {"ats_boards": 10, "ats_boards_failed": 1},
+        "monitor": {
+            "shards": {
+                "workday-csc": {
+                    "csc": block,
+                    "failed_boards": [{"board": "workday:bad/Site", "error": "HTTP 403"}],
+                }
+            }
+        },
+    }
+
+
+def test_assess_reports_a_healthy_workday_run_as_info():
+    checks = assess(_workday_report())
+    assert [(c["level"], c["area"]) for c in checks] == [("warn", "ats"), ("info", "workday")]
+    assert checks[0]["detail"] == ["workday-csc: workday:bad/Site (HTTP 403)"]
+    assert "1 new CSC packages" in checks[1]["message"]
+
+
+def test_assess_flags_workday_attention_staleness_and_bad_runs():
+    checks = assess(
+        _workday_report(
+            needs_attention=True,
+            age_hours=60.0,
+            status="aborted",
+            abort_reason="cloudflare",
+            latest_attempt={"run_id": "2026-12-04_00-00-00", "status": "skipped_backoff"},
+        )
+    )
+    errors = [c["message"] for c in checks if c["level"] == "error"]
+    assert any("needs attention" in m for m in errors)
+    assert any("60 h old" in m for m in errors)
+    assert any("aborted (cloudflare)" in m for m in errors)
+    assert any("skipped (throttle backoff)" in c["message"] for c in checks if c["level"] == "warn")
+    stale = assess(_workday_report(age_hours=40.0))
+    assert any(c["level"] == "warn" and "40 h old" in c["message"] for c in stale)
+    missing = assess(_workday_report(age_hours=None))
+    assert any(c["level"] == "error" and "no finished CSC" in c["message"] for c in missing)
+
+
+def test_history_row_keeps_workday_freshness():
+    row = history_row(_workday_report(age_hours=12.5))
+    assert row["workday_age_hours"] == 12.5
 
 
 def test_assess_is_quiet_for_a_clean_run():

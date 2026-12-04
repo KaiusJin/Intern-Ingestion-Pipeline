@@ -123,11 +123,11 @@ def assess(report: dict[str, Any]) -> list[dict[str, Any]]:
     if soft:
         add("warn", "collect", f"{len(soft)} soft failures (queries, boards, retry steps)", soft)
 
-    boards, skipped = q.get("ats_boards") or 0, q.get("ats_boards_skipped_deadline") or 0
+    boards, skipped = q.get("ats_boards") or 0, q.get("ats_boards_skipped") or 0
     if skipped:
         by_shard = sorted(
             (
-                (name, (s.get("stats") or {}).get("ats_boards_skipped_deadline", 0), s)
+                (name, (s.get("stats") or {}).get("ats_boards_skipped", 0), s)
                 for name, s in shards.items()
             ),
             key=lambda item: -item[1],
@@ -138,12 +138,17 @@ def assess(report: dict[str, Any]) -> list[dict[str, Any]]:
             for name, n, s in by_shard
             if n
         ]
+        reasons = ", ".join(
+            f"{_n(v)} {k.removeprefix('ats_boards_skipped_').replace('_', ' ')}"
+            for k, v in sorted(q.items())
+            if k.startswith("ats_boards_skipped_") and v
+        )
         share = skipped / boards if boards else 1.0
         add(
             "error" if share >= 0.1 else "warn",
             "ats",
-            f"{_n(skipped)} of {_n(boards)} ATS boards ({share:.0%}) were never polled: "
-            "the shard's time budget ran out",
+            f"{_n(skipped)} of {_n(boards)} ATS boards ({share:.0%}) were never polled"
+            + (f" ({reasons})" if reasons else ""),
             detail,
         )
     at_budget = [
@@ -155,11 +160,26 @@ def assess(report: dict[str, Any]) -> list[dict[str, Any]]:
         add("warn", "budget", f"{len(at_budget)} shards stopped at their time budget", at_budget)
     failed, missing = q.get("ats_boards_failed") or 0, q.get("ats_boards_missing") or 0
     if failed:
-        add("warn", "ats", f"{_n(failed)} ATS boards failed (see the shard logs)")
+        samples = [
+            f"{name}: {item.get('board')} ({item.get('error')})"
+            for name, s in shards.items()
+            for item in s.get("failed_boards") or []
+        ]
+        add("warn", "ats", f"{_n(failed)} ATS boards failed (see the shard logs)", samples)
     if missing:
         add("info", "ats", f"{_n(missing)} ATS boards no longer exist (404/410/422)")
     if q.get("ats_rate_limited"):
-        add("info", "ats", f"{_n(q['ats_rate_limited'])} ATS 429 cooldowns")
+        add("info", "ats", f"{_n(q['ats_rate_limited'])} ATS 429 responses")
+    if q.get("workday_cloudflare_challenges"):
+        add(
+            "info",
+            "workday",
+            f"{_n(q['workday_cloudflare_challenges'])} Workday Cloudflare challenges",
+        )
+    for name, shard in shards.items():
+        if shard.get("csc") is not None:
+            for level, message in workday_checks(shard["csc"]):
+                add(level, "workday", f"{name}: {message}")
 
     for name in ("stapply", "simplify"):
         if q.get(f"{name}_failed"):
@@ -220,6 +240,51 @@ def assess(report: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(checks, key=lambda c: order[c["level"]])
 
 
+# CSC runs once a day; one skipped run (backoff) still leaves data under 54 h old.
+WORKDAY_WARN_HOURS = 30
+WORKDAY_ERROR_HOURS = 54
+
+
+def workday_checks(csc: dict[str, Any]) -> list[tuple[str, str]]:
+    """Findings for the CSC Workday collector from the workday shard's ``csc`` block."""
+    found: list[tuple[str, str]] = []
+    if csc.get("needs_attention"):
+        found.append(
+            ("error", "CSC Workday collector needs attention (throttled out runs in a row)")
+        )
+    age = csc.get("age_hours")
+    if age is None:
+        found.append(("error", "no finished CSC Workday run (result.json missing)"))
+    elif age > WORKDAY_ERROR_HOURS:
+        found.append(("error", f"last finished CSC Workday run is {age:.0f} h old"))
+    elif age > WORKDAY_WARN_HOURS:
+        found.append(("warn", f"last finished CSC Workday run is {age:.0f} h old"))
+    status, reason = csc.get("status"), csc.get("abort_reason")
+    suffix = f" ({reason})" if reason else ""
+    if status in {"aborted", "failed"}:
+        found.append(("error", f"last CSC Workday run {csc.get('run_id')} {status}{suffix}"))
+    elif status == "partial":
+        found.append(("warn", f"last CSC Workday run {csc.get('run_id')} was partial{suffix}"))
+    attempt = csc.get("latest_attempt") or {}
+    if attempt.get("status") == "crashed":
+        found.append(
+            ("error", f"CSC Workday run {attempt.get('run_id')} crashed: {attempt.get('error')}")
+        )
+    elif attempt.get("status") == "skipped_backoff":
+        found.append(
+            ("warn", f"CSC Workday run {attempt.get('run_id')} skipped (throttle backoff)")
+        )
+    packages = csc.get("packages") or []
+    found.append(
+        (
+            "info",
+            f"{len(packages)} new CSC packages; last run {csc.get('run_id')} "
+            f"({csc.get('mode')}, {status})",
+        )
+    )
+    return found
+
+
 # --------------------------------------------------------------------------- report rows
 
 
@@ -234,6 +299,13 @@ def wall_seconds(report: dict[str, Any]) -> float | None:
     except ValueError:
         return None
     return round(delta.total_seconds())
+
+
+def _workday(monitor: dict[str, Any]) -> dict[str, Any]:
+    for shard in (monitor.get("shards") or {}).values():
+        if shard.get("csc") is not None:
+            return shard["csc"]
+    return {}
 
 
 def history_row(report: dict[str, Any]) -> dict[str, Any]:
@@ -262,9 +334,13 @@ def history_row(report: dict[str, Any]) -> dict[str, Any]:
         },
         "failed_queries": query.get("failed"),
         "ats_boards_failed": query.get("ats_boards_failed"),
-        "ats_boards_skipped": query.get("ats_boards_skipped_deadline"),
+        "ats_boards_skipped": query.get("ats_boards_skipped"),
         "rate_limited": query.get("ats_rate_limited"),
         "ats_boards": query.get("ats_boards"),
+        "workday_new_jobs": query.get("workday_new_jobs"),
+        "workday_cloudflare_challenges": query.get("workday_cloudflare_challenges"),
+        "workday_needs_attention": query.get("workday_needs_attention"),
+        "workday_age_hours": _workday(monitor).get("age_hours"),
         "checks_error": sum(1 for c in report.get("checks") or [] if c.get("level") == "error"),
         "checks_warn": sum(1 for c in report.get("checks") or [] if c.get("level") == "warn"),
         "error": report.get("error"),
@@ -358,10 +434,15 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"{query.get('ats_boards_ok', 0)} / {query.get('ats_boards_failed', 0)}",
         ),
         (
-            "ATS boards missing / skipped at deadline",
-            f"{query.get('ats_boards_missing', 0)} / {query.get('ats_boards_skipped_deadline', 0)}",
+            "ATS boards missing / never polled",
+            f"{query.get('ats_boards_missing', 0)} / {query.get('ats_boards_skipped', 0)}",
         ),
-        ("ATS 429 cooldowns", query.get("ats_rate_limited", 0)),
+        ("ATS 429 responses", query.get("ats_rate_limited", 0)),
+        (
+            "Workday new jobs / packages / Cloudflare challenges",
+            f"{query.get('workday_new_jobs', 0)} / {query.get('workday_package_count', 0)} / "
+            f"{query.get('workday_cloudflare_challenges', 0)}",
+        ),
         ("Stapply jobs", query.get("stapply_jobs_kept")),
         ("Simplify gap-fill jobs", query.get("simplify_gap_fill_jobs")),
     ]

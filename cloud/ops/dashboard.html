@@ -204,7 +204,7 @@
         <div class="panel"><h3>Jobs in database (live, total) and feed</h3><div id="liveChart"></div><div class="legend" id="liveLegend"></div></div>
         <div class="panel"><h3>New and archived jobs per run</h3><div id="newChart"></div><div class="legend" id="newLegend"></div></div>
         <div class="panel"><h3>Jobs collected per collector</h3><div id="sourceChart"></div><div class="legend" id="sourceLegend"></div></div>
-        <div class="panel"><h3>ATS boards never polled, and 429 cooldowns</h3><div id="skipChart"></div><div class="legend" id="skipLegend"></div></div>
+        <div class="panel"><h3>ATS boards never polled, and 429 responses</h3><div id="skipChart"></div><div class="legend" id="skipLegend"></div></div>
         <div class="panel"><h3>SimplifyJobs coverage</h3><div id="recallChart"></div></div>
         <div class="panel"><h3>Run duration (minutes)</h3><div id="durationChart"></div></div>
         <div class="panel"><h3>Live jobs by opportunity type</h3><div id="typeChart"></div><div class="legend" id="typeLegend"></div></div>
@@ -270,16 +270,22 @@ function bars(title, counts) {
 function shardInfo(name, s) {
   const st = s.stats || {};
   const kind = s.kind || name.split("-")[0];
+  // Reports from before the rename only carry the deadline reason.
+  const boardsSkipped = st.ats_boards_skipped ?? st.ats_boards_skipped_deadline;
   const waits = sum(st.ats_rate_limited, st.linkedin_rate_limit_waits, st.linkedin_detail_rate_limit_waits,
     st.linkedin_retry_detail_rate_limit_waits, st.indeed_rate_limit_waits);
-  const skipped = sum(st.ats_boards_skipped_deadline, st.linkedin_unfinished, st.linkedin_detail_unfinished,
+  const skipped = sum(boardsSkipped, st.linkedin_unfinished, st.linkedin_detail_unfinished,
     st.linkedin_retry_detail_unfinished, st.skipped);
   const failedPages = sum(st.ats_boards_failed, st.failed, st.linkedin_detail_failed, st.linkedin_retry_detail_failed,
     st.simplify_detail_requested != null ? st.simplify_detail_requested - (st.simplify_detail_found || 0) : 0);
   const work = [];
   if (st.ats_boards != null) {
     work.push(`boards ${num(st.ats_boards_ok)}/${num(st.ats_boards)} ok`);
-    if (st.ats_boards_skipped_deadline) work.push(`<span class="err">${num(st.ats_boards_skipped_deadline)} never polled</span>`);
+    if (boardsSkipped) {
+      const reasons = Object.entries(st).filter(([k, v]) => k.startsWith("ats_boards_skipped_") && v)
+        .map(([k, v]) => `${num(v)} ${k.slice("ats_boards_skipped_".length).replace(/_/g, " ")}`).join(", ");
+      work.push(`<span class="err">${num(boardsSkipped)} never polled</span>` + (reasons ? ` (${esc(reasons)})` : ""));
+    }
     if (st.ats_boards_failed) work.push(`<span class="warn">${num(st.ats_boards_failed)} failed</span>`);
     if (st.ats_boards_missing) work.push(`${num(st.ats_boards_missing)} gone`);
     if (st.ats_boards_truncated) work.push(`${num(st.ats_boards_truncated)} truncated`);
@@ -297,6 +303,17 @@ function shardInfo(name, s) {
   [jd("linkedin_detail"), st.linkedin_retry_pending != null ? `retry ${num(st.linkedin_retry_pending)} pending` : null,
    jd("linkedin_retry_detail")].filter(Boolean).forEach((x) => work.push(x));
   if (st.simplify_detail_requested != null) work.push(`JD ${num(st.simplify_detail_found)}/${num(st.simplify_detail_requested)} found`);
+  const csc = s.csc;
+  if (csc) {
+    work.push(`${num(st.workday_new_jobs)} new jobs from ${num((csc.packages || []).length)} packages`);
+    if (st.ats_rate_limited) work.push(`<span class="warn">${num(st.ats_rate_limited)} 429s</span>`);
+    if (st.workday_cloudflare_challenges) work.push(`<span class="warn">${num(st.workday_cloudflare_challenges)} Cloudflare challenges</span>`);
+    work.push(`CSC ${esc(csc.run_id || "–")} ${esc(csc.mode || "")} ${esc(csc.status || "–")}` +
+      (csc.abort_reason ? ` (${esc(csc.abort_reason)})` : "") +
+      (csc.age_hours != null ? `, ${csc.age_hours.toFixed(0)} h old` : ""));
+    const attempt = csc.latest_attempt || {};
+    if (attempt.status && attempt.run_id !== csc.run_id) work.push(`latest attempt ${esc(attempt.status)}`);
+  }
   if (kind === "discover") {
     if (st.simplify_active_in_scope != null) work.push(`${num(st.simplify_active_in_scope)} Simplify listings`);
     if (st.stapply_jobs_kept != null) work.push(`${num(st.stapply_jobs_kept)} Stapply jobs`);
@@ -306,7 +323,11 @@ function shardInfo(name, s) {
   const atBudget = s.budget_seconds && s.seconds >= 0.97 * s.budget_seconds;
   let level = "ok", status = "ok";
   if (s.missing) { level = "error"; status = "no artifact"; }
-  else if (st.ats_boards_skipped_deadline || st.linkedin_unfinished) { level = "error"; status = "cut off"; }
+  else if (csc && csc.needs_attention) { level = "error"; status = "needs attention"; }
+  else if (csc && (csc.age_hours == null || csc.age_hours > 54)) { level = "error"; status = "stale"; }
+  else if (csc && ["aborted", "failed"].includes(csc.status)) { level = "error"; status = csc.status; }
+  else if (boardsSkipped || st.linkedin_unfinished) { level = "error"; status = "cut off"; }
+  else if (csc && (csc.age_hours > 30 || csc.status === "partial" || ["crashed", "skipped_backoff"].includes((csc.latest_attempt || {}).status))) { level = "warn"; status = csc.status === "partial" ? "partial" : "late"; }
   else if (atBudget) { level = "warn"; status = "at budget"; }
   else if (s.failures || failedPages) { level = "warn"; status = "failures"; }
   return { name, kind, s, st, waits, skipped, failedPages, work, atBudget, level, status };
@@ -600,8 +621,8 @@ function renderTrends() {
   chart($("liveChart"), $("liveLegend"), runs, (r) => ({ live: r.db_live, total: r.db_total, feed: r.feed_jobs }), mark, { keys: ["live", "total", "feed"] });
   chart($("newChart"), $("newLegend"), runs, (r) => ({ new: r.db_new ?? r.created, archived: r.db_archived }), mark, { keys: ["new", "archived"] });
   chart($("sourceChart"), $("sourceLegend"), runs, (r) => r.sources, mark);
-  chart($("skipChart"), $("skipLegend"), runs, (r) => ({ "boards never polled": r.ats_boards_skipped, "429 cooldowns": r.rate_limited }), mark,
-    { keys: ["boards never polled", "429 cooldowns"] });
+  chart($("skipChart"), $("skipLegend"), runs, (r) => ({ "boards never polled": r.ats_boards_skipped, "429 responses": r.rate_limited }), mark,
+    { keys: ["boards never polled", "429 responses"] });
   chart($("typeChart"), $("typeLegend"), runs, (r) => r.types, mark);
   chart($("recallChart"), null, runs, (r) => ({ recall: r.recall }), mark, { max: 1, format: pct, keys: ["recall"] });
   chart($("sizeChart"), null, runs, (r) => ({ size: r.db_bytes == null ? null : r.db_bytes / 1048576 }), mark, { keys: ["size"] });

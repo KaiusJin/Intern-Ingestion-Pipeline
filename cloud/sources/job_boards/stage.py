@@ -122,6 +122,8 @@ async def poll_boards(
     )
     stats = {f"ats_{key}": int(value) for key, value in collection.stats.items()}
     stats["ats_boards"] = len(boards)
+    # Same total the Workday shard reports; ``ats_boards_skipped_deadline`` is the reason.
+    stats["ats_boards_skipped"] = stats.get("ats_boards_skipped_deadline", 0)
     stats["ats_seconds"] = round(time.monotonic() - started)
     log(
         f"ATS stage complete in {time.monotonic() - started:.1f}s: "
