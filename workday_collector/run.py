@@ -45,6 +45,7 @@ from workday_collector import DEFAULT_BOARDS_PATH
 from workday_collector.archive import JsonlArchive
 from workday_collector.boards import Board, load_boards, merge_boards
 from workday_collector.collector import (
+    DEFAULT_MAX_CONCURRENT_PODS,
     PAYLOAD_ERRORS,
     USER_AGENT,
     CollectorConfig,
@@ -77,15 +78,16 @@ from workday_collector.simplify import SimplifyListing, fetch_simplify, gap_fill
 from workday_collector.stapply import StapplyUnavailableError, collect_stapply_jobs
 from workday_collector.throttle import (
     DEFAULT_MAX_RPS,
-    POD_MIN_INTERVAL_SECONDS,
+    POD_MAX_RPS,
     BoardFetchError,
     GlobalLimiter,
+    PodLimiter,
     RunGuard,
 )
 
 SCHEMA_VERSION = 2
 DEFAULT_OUT_DIR = Path("data/workday")
-DEFAULT_DEADLINE_MINUTES = 300
+DEFAULT_DEADLINE_MINUTES = 600
 # Boards skipped for 429s above this share make the run count as throttled out.
 THROTTLED_OUT_SHARE = 0.25
 # Boards failing (non-429 errors) above this share make the run "partial", not "ok".
@@ -427,7 +429,7 @@ def run_workday_collection(
     sleep: Any = time.sleep,
     max_rps: float = DEFAULT_MAX_RPS,
     max_concurrent_pods: int | None = None,
-    pod_min_interval: float = POD_MIN_INTERVAL_SECONDS,
+    pod_max_rps: float = POD_MAX_RPS,
     deadline_minutes: float | None = DEFAULT_DEADLINE_MINUTES,
     retention_days: int = DEFAULT_RETENTION_DAYS,
     ignore_backoff: bool = False,
@@ -491,11 +493,11 @@ def run_workday_collection(
             }
             write_run_history(out_dir / "history", run_id, summary, [])
             return summary
-        initial_rps = max_rps * rate_scale_for(backoff)
-        if initial_rps < max_rps:
+        pod_initial_rps = pod_max_rps * rate_scale_for(backoff)
+        if pod_initial_rps < pod_max_rps:
             log(
-                f"Recent throttled runs ({backoff.get('consecutive_aborts')}): starting at "
-                f"{initial_rps:.2f} req/s instead of {max_rps:.2f}",
+                f"Recent throttled runs ({backoff.get('consecutive_aborts')}): pods start at "
+                f"{pod_initial_rps:.2f} req/s instead of {pod_max_rps:.2f}",
                 "WARN",
             )
 
@@ -526,10 +528,10 @@ def run_workday_collection(
             sleep=sleep,
             deadline_seconds=deadline_minutes * 60 if deadline_minutes else None,
         )
-        limiter = GlobalLimiter(max_rps, initial_rps=initial_rps)
+        limiter = GlobalLimiter(max_rps)
         metrics = HttpMetrics()
         config = CollectorConfig(
-            max_rps=max_rps, initial_rps=initial_rps, pod_min_interval=pod_min_interval
+            max_rps=max_rps, pod_max_rps=pod_max_rps, pod_initial_rps=pod_initial_rps
         )
         if max_concurrent_pods:
             config.max_concurrent_pods = max_concurrent_pods
@@ -562,7 +564,7 @@ def run_workday_collection(
                 limiter=limiter,
                 guard=guard,
                 metrics=metrics,
-                min_interval=pod_min_interval,
+                pod_limiter=PodLimiter(pod_max_rps, initial_rps=pod_initial_rps),
                 log=log,
                 events=events,
             )
@@ -692,8 +694,6 @@ def run_workday_collection(
             "http_events": events.stats(),
             "pacing": {
                 **collected.limiter,
-                "initial_rps": round(initial_rps, 3),
-                "pod_min_interval_seconds": pod_min_interval,
                 "max_concurrent_pods": config.max_concurrent_pods,
                 "deadline_minutes": deadline_minutes,
                 "user_agent": USER_AGENT,
@@ -840,8 +840,9 @@ def _log_summary(summary: dict[str, Any]) -> None:
         )
     pacing = summary["pacing"]
     log(
-        f"Pacing: rps start={pacing['initial_rps']} final={pacing['final_rps']} "
-        f"max={pacing['max_rps']} decreases={pacing['decreases']}; backoff={summary['backoff']}"
+        f"Pacing: pod rps start={pacing['pod_initial_rps']} max={pacing['pod_max_rps']} "
+        f"halvings={pacing['pod_decreases']} total cap={pacing['max_rps_total']} "
+        f"concurrent_pods={pacing['max_concurrent_pods']}; backoff={summary['backoff']}"
     )
     log(f"Seen store: {summary['seen_store']}")
     if summary["pods"]:
@@ -851,11 +852,12 @@ def _log_summary(summary: dict[str, Any]) -> None:
             lat = h.get("latency_seconds") or {}
             log(
                 f"  {pod}: {stats['duration_seconds']:.1f}s state={stats.get('state')} "
-                f"done={stats['boards_done']}/{stats['boards_total']} ok={stats['boards_ok']} "
+                f"polled={stats['boards_polled']}/{stats['boards_total']} ok={stats['boards_ok']} "
                 f"missing={stats['boards_missing']} failed={stats['boards_failed']} "
                 f"skipped={stats['boards_skipped']} new_jobs={stats['jobs_new']} "
                 f"known={stats['postings_known']} | req={h.get('requests', 0)} "
                 f"status={h.get('status_counts', {})} rps={h.get('rps_avg')} "
+                f"pod_rps={stats.get('pacing', {})} max_in_row={stats.get('max_consecutive_throttled')} "
                 f"p50={lat.get('p50')}s p95={lat.get('p95')}s timeouts={h.get('timeouts', 0)} "
                 f"in={human_bytes(h.get('bytes_in'))}"
             )
@@ -914,13 +916,13 @@ def main(argv: list[str] | None = None) -> None:
         "--max-concurrent-pods",
         type=int,
         default=None,
-        help="Pods polled at the same time (default 4).",
+        help=f"Pods polled at the same time (default {DEFAULT_MAX_CONCURRENT_PODS}).",
     )
     parser.add_argument(
-        "--pod-min-interval",
+        "--pod-max-rps",
         type=float,
-        default=POD_MIN_INTERVAL_SECONDS,
-        help=f"Min seconds between two requests to one pod (default {POD_MIN_INTERVAL_SECONDS}).",
+        default=POD_MAX_RPS,
+        help=f"Highest request rate of one pod; it halves on every 429 (default {POD_MAX_RPS}).",
     )
     parser.add_argument(
         "--deadline-minutes",
@@ -945,7 +947,7 @@ def main(argv: list[str] | None = None) -> None:
         log_file=args.log_file,
         max_rps=args.max_rps,
         max_concurrent_pods=args.max_concurrent_pods,
-        pod_min_interval=args.pod_min_interval,
+        pod_max_rps=args.pod_max_rps,
         deadline_minutes=args.deadline_minutes or None,
         retention_days=args.retention_days,
         ignore_backoff=args.ignore_backoff,

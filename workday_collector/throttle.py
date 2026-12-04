@@ -1,21 +1,23 @@
 """Request pacing, response classification and give-up rules.
 
-Workday career sites sit behind Cloudflare, which throttles per client IP across
-*every* tenant and pod. So pacing is global (one budget for the whole process),
-not per pod, and a 429 anywhere slows every worker down.
+Cloudflare throttles Workday pods differently (one run saw 15 % 429s on wd12 and
+74 % on wd3 at the same time), so each pod has its own adaptive request rate. A
+fixed total ceiling (``GlobalLimiter``) only caps the whole process.
 
 Escalation, from mildest to hardest:
 
-1. A plain 429 retries the same request up to ``RATE_LIMIT_MAX_RETRIES`` (10) times
-   on a growing ladder (Retry-After wins) and halves the global request rate.
-2. A request that is still throttled after its retries trips its pod's breaker: the
-   pod pauses ``POD_COOLDOWN_SECONDS``; on the second trip its remaining boards are
-   abandoned for this run.
-3. A Cloudflare challenge / block page is retried up to ``CLOUDFLARE_BOARD_MAX_CHALLENGES``
-   (20) times on that board; reaching the limit skips that board (``skipped_cloudflare``)
-   and the pod moves on to the next board instead of aborting the whole run.
-4. An aborted run writes a backoff state file so the next cron run starts slower
-   or, after repeated aborts, skips its turn (see ``history.py``).
+1. Every 429 or Cloudflare challenge halves that pod's rate (floor ``POD_MIN_RPS``);
+   every success adds ``POD_RECOVER_STEP`` back, up to ``POD_MAX_RPS``. The request is
+   retried after a pause: plain 429s up to ``RATE_LIMIT_MAX_RETRIES`` (10) times on a
+   growing ladder (Retry-After wins), challenges on the ``CLOUDFLARE_BACKOFF_SECONDS``
+   ladder.
+2. A board that collects ``CLOUDFLARE_BOARD_MAX_CHALLENGES`` (20) challenges is skipped
+   (``skipped_cloudflare``). A plain 429 still there after its retries defers the board
+   and pauses the pod ``POD_COOLDOWN_SECONDS``; the second time the pod is abandoned.
+3. ``POD_SKIP_CONSECUTIVE_THROTTLED`` (20) 429s / challenges in a row on one pod, with
+   no success in between, abandon that pod: its remaining boards are skipped this run.
+4. A throttled-out run writes a backoff state file so the next cron run starts its
+   pods slower or, after repeated throttled runs, skips one day (see ``history.py``).
 """
 
 from __future__ import annotations
@@ -49,10 +51,14 @@ POD_MAX_TRIPS = 2
 # Per-board give-up on Cloudflare challenge / block.
 CLOUDFLARE_BOARD_MAX_CHALLENGES = 20
 
-# Pacing defaults (requests per second, for the whole process).
-DEFAULT_MAX_RPS = 2.0
-MIN_RPS = 0.2
-POD_MIN_INTERVAL_SECONDS = 1.0
+# A pod is abandoned after this many 429s / challenges in a row (no success between).
+POD_SKIP_CONSECUTIVE_THROTTLED = 20
+
+# Pacing (requests per second).
+DEFAULT_MAX_RPS = 4.0  # fixed ceiling for the whole process
+POD_MAX_RPS = 1.0  # one pod at full speed
+POD_MIN_RPS = 0.05  # one request every 20 s at worst
+POD_RECOVER_STEP = 0.05  # added to a pod's rate per success
 
 _CF_CHALLENGE_MARKERS = (
     "challenge-platform",
@@ -84,6 +90,10 @@ class CloudflareChallengeError(BoardFetchError):
 
 class PodAbandonedError(BoardFetchError):
     """The pod's breaker gave up; its remaining boards are skipped this run."""
+
+    def __init__(self, message: str, *, cloudflare: bool = False) -> None:
+        super().__init__(message)
+        self.cloudflare = cloudflare
 
 
 class RunAbortedError(BoardFetchError):
@@ -195,49 +205,83 @@ class RunGuard:
 
 
 class GlobalLimiter:
-    """One request budget for the process: jittered spacing plus AIMD on 429s."""
+    """Fixed ceiling on requests per second for the whole process (jittered spacing)."""
 
     def __init__(
         self,
         max_rps: float = DEFAULT_MAX_RPS,
         *,
-        initial_rps: float | None = None,
-        min_rps: float = MIN_RPS,
         clock: Callable[[], float] = time.monotonic,
         rng: random.Random | None = None,
     ) -> None:
-        self.max_rps = max(min_rps, max_rps)
-        self.min_rps = min_rps
-        self.rps = min(self.max_rps, initial_rps or self.max_rps)
+        self.max_rps = max_rps
         self.clock = clock
         self.rng = rng or random.Random()
         self._lock = threading.Lock()
         self._next = 0.0
-        self._successes = 0
-        self.decreases = 0
 
     def reserve(self) -> float:
         """Reserve the next slot; return how long the caller must wait for it."""
         with self._lock:
             now = self.clock()
             slot = max(now, self._next)
-            self._next = slot + (1.0 / self.rps) * self.rng.uniform(0.7, 1.4)
+            self._next = slot + (1.0 / self.max_rps) * self.rng.uniform(0.7, 1.4)
+            return slot - now
+
+
+class PodLimiter:
+    """One pod's adaptive rate: halve on every throttle, add a step per success."""
+
+    def __init__(
+        self,
+        max_rps: float = POD_MAX_RPS,
+        *,
+        initial_rps: float | None = None,
+        min_rps: float = POD_MIN_RPS,
+        step: float = POD_RECOVER_STEP,
+        clock: Callable[[], float] = time.monotonic,
+        rng: random.Random | None = None,
+    ) -> None:
+        self.max_rps = max(min_rps, max_rps)
+        self.min_rps = min_rps
+        self.step = step
+        self.rps = min(self.max_rps, max(min_rps, initial_rps or self.max_rps))
+        self.lowest_rps = self.rps
+        self.clock = clock
+        self.rng = rng or random.Random()
+        self._lock = threading.Lock()
+        self._next = 0.0
+        self.decreases = 0
+        self.increases = 0
+
+    def reserve(self) -> float:
+        with self._lock:
+            now = self.clock()
+            slot = max(now, self._next)
+            self._next = slot + (1.0 / self.rps) * self.rng.uniform(0.7, 1.5)
             return slot - now
 
     def on_success(self) -> None:
         with self._lock:
-            self._successes += 1
-            if self._successes >= 25 and self.rps < self.max_rps:
-                self.rps = min(self.max_rps, self.rps * 1.1)
-                self._successes = 0
+            if self.rps < self.max_rps:
+                self.rps = min(self.max_rps, self.rps + self.step)
+                self.increases += 1
 
     def on_throttle(self) -> None:
         with self._lock:
             self.rps = max(self.min_rps, self.rps / 2)
-            self._successes = 0
+            self.lowest_rps = min(self.lowest_rps, self.rps)
             self.decreases += 1
-            # Push the next slot out too, so in-flight workers do not stampede.
             self._next = max(self._next, self.clock() + 1.0 / self.rps)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "rps": round(self.rps, 3),
+                "lowest_rps": round(self.lowest_rps, 3),
+                "decreases": self.decreases,
+                "increases": self.increases,
+            }
 
 
 @dataclass
@@ -245,6 +289,7 @@ class PodBreaker:
     """Per-pod health: healthy -> throttled -> cooling -> abandoned."""
 
     consecutive_429: int = 0
+    max_consecutive_429: int = 0
     trips: int = 0
     state: str = "healthy"
     cooling_until: float = 0.0
@@ -255,8 +300,13 @@ class PodBreaker:
             self.state = "healthy"
 
     def on_throttle(self) -> None:
+        """Count a 429 / challenge; ``POD_SKIP_CONSECUTIVE_THROTTLED`` in a row abandon."""
         self.consecutive_429 += 1
-        self.state = "throttled"
+        self.max_consecutive_429 = max(self.max_consecutive_429, self.consecutive_429)
+        if self.consecutive_429 >= POD_SKIP_CONSECUTIVE_THROTTLED:
+            self.state = "abandoned"
+        else:
+            self.state = "throttled"
 
     def on_exhausted(self, now: float) -> None:
         """A request used up its retries: pause the pod, or abandon it on the second trip."""
