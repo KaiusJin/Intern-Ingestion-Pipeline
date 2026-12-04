@@ -90,9 +90,12 @@ pod, so pacing is global, not per pod.
    1015/1020): retried after a long pause (60/120/300/600/900 s). The **10th** in a run
    aborts the whole run.
 4. **Across runs**: a run aborted by Cloudflare, or with ≥25 % of its boards skipped for
-   429s, writes `state/backoff.json`. The next daily run starts at half the rate; from
-   the second throttled run in a row, runs inside the window (23 h, 46 h, max 96 h) are
-   skipped. A run that is not throttled out resets it.
+   429s, counts as throttled out (`state/backoff.json`). Throttled runs in a row:
+   1st → the next run starts at 1/2 rate; 2nd → 1/4 rate and `needs_attention: true`;
+   3rd and later → 1/8 rate (0.25 req/s) and the next daily run is skipped (24 h from
+   the end of the run, never longer), so the collector still runs at least every other
+   day. A run that is not throttled out resets everything. `needs_attention` is in
+   `result.json`, `history/runs.jsonl` and logged as `NEEDS ATTENTION` (ERROR).
 
 ## Output Files
 
@@ -129,8 +132,8 @@ latency), `network` (hostname, local IP, proxy, per pod remote IPs and Cloudflar
 `history`. A run skipped by backoff or one that crashed writes only `history/` and the log
 (`status: skipped_backoff` / `crashed`); `result.json` keeps the last finished run.
 
-## Run CronJob (once a day)
+## Run CronJob (once a day, 00:00 server time)
 
 ```cron
-0 9 * * * /usr/bin/flock -n /path/data/workday/workday.lock /bin/bash -lc 'cd /path/intern-ingestion-pipeline && .venv/bin/python -m workday_collector --out-dir data/workday >/dev/null 2>> data/workday/logs/cron-stderr.log'
+0 0 * * * /usr/bin/flock -n /path/data/workday/workday.lock /bin/bash -lc 'cd /path/intern-ingestion-pipeline && .venv/bin/python -m workday_collector --out-dir data/workday >/dev/null 2>> data/workday/logs/cron-stderr.log'
 ```
