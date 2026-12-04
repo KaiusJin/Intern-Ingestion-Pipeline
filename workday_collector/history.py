@@ -34,8 +34,13 @@ from typing import Any
 DEFAULT_RETENTION_DAYS = 183
 # The collector runs once a day: the first throttled run lets the next day's run go
 # ahead at half speed; from the second in a row, whole days are skipped.
-BACKOFF_BASE_HOURS = 23.0
-BACKOFF_MAX_HOURS = 96.0
+# Cross-run backoff (daily schedule). A throttled-out run only slows the next one
+# down (rate_scale_for); from the 3rd throttled run in a row the next daily run is
+# skipped (24 h from the end of the run, so exactly one daily slot), never longer.
+# From the 2nd in a row the run is flagged for a human (needs_attention).
+BACKOFF_SKIP_AFTER = 3
+BACKOFF_SKIP_HOURS = 24.0
+BACKOFF_ALERT_AFTER = 2
 INDEX_FILES = ("runs.jsonl", "index.jsonl")
 
 
@@ -100,6 +105,7 @@ def write_run_history(
             "timeouts": http.get("timeouts"),
             "local_ip": (summary.get("network") or {}).get("local_ip"),
             "git_commit": (summary.get("code") or {}).get("git_commit"),
+            "needs_attention": summary.get("needs_attention"),
             "error": summary.get("error"),
         }
     )
@@ -189,20 +195,32 @@ def update_backoff(
     detail: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Escalate after a run Cloudflare / 429 cut short; reset after one that was not."""
+    """Escalate after a run Cloudflare / 429 cut short; reset after one that was not.
+
+    1st throttled run in a row: next run at 1/2 rate. 2nd: 1/4 rate and
+    ``needs_attention``. 3rd and later: 1/8 rate, and the next daily run is skipped.
+    """
     now = now or datetime.now(UTC)
     if throttled_out:
         aborts = int(state.get("consecutive_aborts", 0)) + 1
-        hours = min(BACKOFF_MAX_HOURS, BACKOFF_BASE_HOURS * 2 ** (aborts - 1))
         new_state = {
             "consecutive_aborts": aborts,
             "last_reason": abort_reason,
             "last_detail": detail,
-            "until": (now + timedelta(hours=hours)).isoformat(),
+            "until": (
+                (now + timedelta(hours=BACKOFF_SKIP_HOURS)).isoformat()
+                if aborts >= BACKOFF_SKIP_AFTER
+                else None
+            ),
+            "needs_attention": aborts >= BACKOFF_ALERT_AFTER,
             "updated_at": now.isoformat(),
         }
     else:
-        new_state = {"consecutive_aborts": 0, "updated_at": now.isoformat()}
+        new_state = {
+            "consecutive_aborts": 0,
+            "needs_attention": False,
+            "updated_at": now.isoformat(),
+        }
     _write_text_atomic(path, json.dumps(new_state, indent=2) + "\n")
     return new_state
 

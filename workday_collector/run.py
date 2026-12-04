@@ -475,13 +475,14 @@ def run_workday_collection(
                 f"Skipping run: backoff active until {backoff.get('until')} after "
                 f"{backoff.get('consecutive_aborts')} throttled runs "
                 f"({backoff.get('last_reason')}: {backoff.get('last_detail')}). "
-                "Use --ignore-backoff to force.",
-                "WARN",
+                "Use --ignore-backoff to force. NEEDS ATTENTION.",
+                "ERROR",
             )
             summary = {
                 "schema_version": SCHEMA_VERSION,
                 "run_id": run_id,
                 "status": "skipped_backoff",
+                "needs_attention": bool(backoff.get("needs_attention")),
                 "code": version,
                 "started_at": started_at.isoformat(),
                 "finished_at": datetime.now(UTC).isoformat(),
@@ -697,6 +698,7 @@ def run_workday_collection(
                 "user_agent": USER_AGENT,
             },
             "backoff": backoff_after,
+            "needs_attention": bool(backoff_after.get("needs_attention")),
             "network": {
                 **identity,
                 "remote": _pod_network(
@@ -766,6 +768,17 @@ def _log_summary(summary: dict[str, Any]) -> None:
     jobs = summary["jobs"]
     abort = summary["abort"]
     log("=" * 72)
+    if summary.get("needs_attention"):
+        log(
+            f"NEEDS ATTENTION: {summary['backoff']['consecutive_aborts']} throttled runs "
+            f"in a row ({summary['backoff'].get('last_reason')}); "
+            + (
+                f"next run skipped until {summary['backoff']['until']}"
+                if summary["backoff"].get("until")
+                else "next run starts slower"
+            ),
+            "ERROR",
+        )
     log(
         f"RUN SUMMARY {summary['run_id']} status={summary['status']} mode={summary['mode']}"
         + (f" abort={abort['reason']} ({abort['detail']})" if abort else "")

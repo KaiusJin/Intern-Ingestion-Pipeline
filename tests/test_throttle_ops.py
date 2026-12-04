@@ -613,21 +613,29 @@ def test_prune_only_removes_files_older_than_retention(tmp_path: Path) -> None:
     assert len(index.read_text().splitlines()) == 1
 
 
-def test_backoff_escalates_by_day_and_resets(tmp_path: Path) -> None:
+def test_backoff_slows_down_then_skips_at_most_one_day(tmp_path: Path) -> None:
     path = tmp_path / "backoff.json"
-    now = datetime(2026, 12, 3, 12, tzinfo=UTC)
-    state = update_backoff(
-        path, {}, throttled_out=True, abort_reason="cloudflare", now=now
-    )
-    assert state["consecutive_aborts"] == 1
-    assert backoff_active(state, now + timedelta(hours=22))
-    assert not backoff_active(
-        state, now + timedelta(hours=24)
-    )  # next daily run goes ahead
-    assert rate_scale_for(state) == 0.5
-    state = update_backoff(
-        path, state, throttled_out=True, abort_reason="cloudflare", now=now
-    )
-    assert backoff_active(state, now + timedelta(hours=40))  # skips the next day
-    state = update_backoff(path, state, throttled_out=False, abort_reason=None, now=now)
-    assert state["consecutive_aborts"] == 0 and not backoff_active(state, now)
+    now = datetime(2026, 12, 3, 0, 30, tzinfo=UTC)
+    nxt = now + timedelta(hours=23, minutes=30)  # next 00:00 run
+
+    def throttled(state: dict[str, Any]) -> dict[str, Any]:
+        return update_backoff(
+            path, state, throttled_out=True, abort_reason="cloudflare", now=now
+        )
+
+    first = throttled({})
+    assert not backoff_active(first, nxt) and rate_scale_for(first) == 0.5
+    assert not first["needs_attention"]
+    second = throttled(first)
+    assert not backoff_active(second, nxt) and rate_scale_for(second) == 0.25
+    assert second["needs_attention"]
+    third = throttled(second)
+    assert backoff_active(third, nxt)  # the next daily run is skipped ...
+    assert not backoff_active(third, nxt + timedelta(days=1))  # ... only that one
+    assert rate_scale_for(third) == 0.125
+    fifth = throttled(throttled(third))
+    assert not backoff_active(fifth, nxt + timedelta(days=1))  # never longer than 24 h
+    assert rate_scale_for(fifth) == 0.125
+    reset = update_backoff(path, fifth, throttled_out=False, abort_reason=None, now=now)
+    assert reset["consecutive_aborts"] == 0 and not reset["needs_attention"]
+    assert not backoff_active(reset, now)
