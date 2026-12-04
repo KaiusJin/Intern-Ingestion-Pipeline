@@ -1,3 +1,46 @@
+# Intern Ingestion Pipeline
+
+US/Canada CS internship collectors that feed the WeCanFindIntern job feed:
+
+- **`workday_collector/`**: Workday, run once a day by cron on the CSC server
+  (Workday throttles GitHub-hosted runners). Described below.
+- **`cloud/`**: Indeed, LinkedIn, Greenhouse, Lever, Ashby, Stapply and SimplifyJobs,
+  run by GitHub Actions (`.github/workflows/cloud-jobs.yml`). It downloads the
+  Workday packages from CSC, merges every source, persists to Supabase and publishes
+  the R2 feed and ops page. See [cloud/README.md](cloud/README.md).
+- **`ingestion_domain/`**: the job contracts `cloud/` shares with the WeCanFindIntern
+  app (`NormalizedJob`, `Location`, canonical jobs, classification, salary, recruiting
+  term, feed format). It is a copy of the app's `wecanfindintern.domain` modules:
+  change both when the feed or the Supabase schema changes.
+
+More: [docs/job-ingestion.md](docs/job-ingestion.md),
+[docs/JOBSPY_INTEGRATION.md](docs/JOBSPY_INTEGRATION.md),
+open issues in [docs/FINDING.md](docs/FINDING.md).
+
+## GitHub Actions
+
+| Workflow | When | What |
+|---|---|---|
+| `cloud-jobs.yml` (Public job feed) | 08:17 and 20:17 UTC, manual | Every non-Workday source, Workday package fetch, merge, publish, `workday-ack` |
+| `ops-dashboard.yml` | push to `master` touching the dashboard | Uploads `ops/index.html` to R2 |
+| `tests.yml` | push to `master`, pull requests | `ruff check .` and `pytest` |
+
+Repository secrets: `SUPABASE_DATABASE_URL`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,
+`CSC_SSH_HOST`, `CSC_SSH_USER`, `CSC_SSH_KEY`, `CSC_KNOWN_HOSTS`. Repository variables:
+`R2_ENDPOINT_URL`, `R2_BUCKET`. Optional environment override: `CSC_WORKDAY_DIR`
+(default `~/intern-ingestion-pipeline/data/workday`).
+
+Hand-off from CSC: `fetch-workday` downloads every `packages/<run_id>.jobs.jsonl.gz`
+listed in `packages/index.jsonl` with a `run_id` newer than
+`data/workday/published_run_id.txt`; `workday-ack` writes that file only after
+`publish` succeeded.
+
+```bash
+python -m pip install -e ".[cloud]" pytest ruff
+ruff check .
+python -m pytest -q
+```
+
 # Workday Collector
 
 Workday CS internship / co-op collector, run once a day by cron on the CSC server.
@@ -28,6 +71,8 @@ postings whose Workday job ID it has not seen, and ships **only those new jobs**
 │   ├── simplify.py             # SimplifyJobs board discovery and gap fill
 │   ├── stapply.py              # Stapply board discovery
 │   └── domain/                 # NormalizedJob, location, text normalization
+├── cloud/                      # GitHub Actions collector (see cloud/README.md)
+├── ingestion_domain/           # Contracts shared with the WeCanFindIntern app
 └── tests/
 ```
 
@@ -113,6 +158,7 @@ the same run), so each pod paces itself; a fixed total ceiling caps the process.
 | `history/<run_id>.result.json`, `history/<run_id>.boards.jsonl.gz` | Full result (for a crash: error, traceback, stages reached); one record per board (pod, status, seconds, requests, candidates, new, known, details failed + first errors, error) | 6 months |
 | `history/<run_id>.http_events.jsonl.gz` | Every abnormal HTTP response or network error: pod, method, URL, attempt, status, kind, error, latency, response headers (`cf-ray`, `cf-mitigated`, `retry-after`, `server`, …), body excerpt, action taken (`retry` / `defer_board_pause_pod` / `abandon_pod` / `abort_run` / `fail_request`), wait, global rate, pod state | 6 months |
 | `state/` | `seen.json.gz`, `catalog.jsonl.gz`, `backoff.json` | rewritten |
+| `published_run_id.txt` | Newest package `run_id` the GitHub Actions publish has ingested (written by `workday-ack`, never by the collector) | rewritten |
 
 `result.json` (`schema_version: 2`): `run_id`, `status` (`ok`; `partial` = some boards
 skipped, run stopped by the deadline, or ≥10 % of boards failed; `aborted` = Cloudflare
