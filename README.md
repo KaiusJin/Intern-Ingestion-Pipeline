@@ -43,10 +43,10 @@ python -m workday_collector --out-dir data/workday --full   # new baseline: ship
 | `--out-dir` | `data/workday` | Output root |
 | `--log-file` | `<out-dir>/logs/<run_id>.log` | Opened in append mode, never truncated |
 | `--full` | off | Fetch and ship every in-scope posting and write a new baseline |
-| `--max-rps` | `2.0` (env `WORKDAY_MAX_RPS`) | Global request ceiling for **all** pods together |
-| `--pod-min-interval` | `1.0` | Minimum seconds between two requests to one pod (jittered) |
-| `--max-concurrent-pods` | `4` | Pods polled at the same time |
-| `--deadline-minutes` | `300` | Stop polling after this; remaining boards are skipped (`deadline`) |
+| `--max-rps` | `4.0` (env `WORKDAY_MAX_RPS`) | Fixed request ceiling for **all** pods together |
+| `--pod-max-rps` | `1.0` | Highest rate of one pod; halved on every 429 / challenge, +0.05 per success |
+| `--max-concurrent-pods` | `16` | Pods polled at the same time |
+| `--deadline-minutes` | `600` | Stop polling after this; remaining boards are skipped (`deadline`) |
 | `--retention-days` | `183` | Delete `logs/`, `history/`, `packages/`, `raw/` files older than this |
 | `--ignore-backoff` | off | Run even if earlier throttled runs set a backoff window |
 
@@ -77,22 +77,27 @@ python -m workday_collector --out-dir data/workday --full   # new baseline: ship
 
 ## Rate limiting and give-up rules
 
-Workday sits behind Cloudflare, which throttles per client IP across every tenant and
-pod, so pacing is global, not per pod.
+Cloudflare throttles Workday pods differently (wd12 and wd3 saw 15 % and 74 % 429s in
+the same run), so each pod paces itself; a fixed total ceiling caps the process.
 
-1. **Plain 429**: the request is retried up to **10 times** (Retry-After wins, else
-   15/30/60/90/120/180/240/300/300/300 s with jitter); every 429 halves the global rate,
-   which recovers slowly after successes.
-2. **Pod breaker**: a request still throttled after 10 retries pauses its pod for 15 min
-   and its board is retried once at the end of the pod's queue; the second time, the
-   pod's remaining boards are skipped. A `Retry-After` over 10 min skips the pod at once.
+1. **Per-pod rate**: each pod starts at 1 req/s (`--pod-max-rps`). Every 429 or
+   Cloudflare challenge halves that pod's rate (floor 0.05 req/s); every success adds
+   0.05 req/s back. Other pods are not slowed. All pods together stay under
+   `--max-rps` (4 req/s).
+2. **Plain 429**: the request is retried up to **10 times** (Retry-After wins, else
+   15/30/60/90/120/180/240/300/300/300 s with jitter). Still throttled after that: the
+   pod pauses 15 min and the board is retried once at the end of the pod's queue; the
+   second time, the pod's remaining boards are skipped. A `Retry-After` over 10 min
+   skips the pod at once.
 3. **Cloudflare challenge / block** (`cf-mitigated: challenge`, "Just a moment", error
-   1015/1020): retried after a long pause (60/120/300/600/900 s). The **10th** in a run
-   aborts the whole run.
-4. **Across runs**: a run aborted by Cloudflare, or with ≥25 % of its boards skipped for
-   429s, counts as throttled out (`state/backoff.json`). Throttled runs in a row:
-   1st → the next run starts at 1/2 rate; 2nd → 1/4 rate and `needs_attention: true`;
-   3rd and later → 1/8 rate (0.25 req/s) and the next daily run is skipped (24 h from
+   1015/1020): retried after 5/10/15/20/30 s. A board with **20** challenges is skipped
+   (`skipped_cloudflare`).
+4. **Pod skip**: **20** 429s / challenges **in a row** on one pod, with no success in
+   between, skip that pod's remaining boards for this run (`skipped_cloudflare` or
+   `skipped_rate_limited`). Other pods carry on.
+5. **Across runs**: a run with ≥25 % of its boards skipped for 429s or challenges, counts as throttled out (`state/backoff.json`). Throttled runs in a row:
+   1st → the next run's pods start at 1/2 rate; 2nd → 1/4 rate and `needs_attention: true`;
+   3rd and later → 1/8 rate (0.125 req/s per pod) and the next daily run is skipped (24 h from
    the end of the run, never longer), so the collector still runs at least every other
    day. A run that is not throttled out resets everything. `needs_attention` is in
    `result.json`, `history/runs.jsonl` and logged as `NEEDS ATTENTION` (ERROR).
