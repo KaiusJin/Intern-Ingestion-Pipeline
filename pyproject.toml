@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "workday-collector"
+name = "intern-ingestion-pipeline"
 version = "0.1.0"
-description = "Standalone Workday job collector for Linux CronJob"
+description = "CS internship collectors: Workday on CSC, every other source on GitHub Actions"
 requires-python = ">=3.11"
 dependencies = [
     "requests[socks]>=2.31.0,<3",
@@ -18,12 +18,40 @@ dependencies = [
     "duckdb>=1.1,<2",
 ]
 
+[project.optional-dependencies]
+# GitHub Actions collector (cloud/); the CSC Workday collector needs only the base set.
+cloud = [
+    "pandas>=2.1.0,<3",
+    "numpy>=1.26.0",
+    "regex>=2024.4.28,<2025",
+    "psycopg[binary,pool]>=3.2,<4",
+    "boto3>=1.36,<2",
+]
+
 [project.scripts]
 workday-collector = "workday_collector.run:main"
 
 [tool.setuptools.packages.find]
-include = ["workday_collector*"]
+include = ["workday_collector*", "cloud*", "ingestion_domain*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
-testpaths = ["tests"]
+addopts = "--import-mode=importlib"
+testpaths = ["tests", "cloud/tests"]
+
+[tool.ruff]
+line-length = 100
+# Code derived from JobSpy keeps its upstream style (see cloud/sources/jobspy/LICENSE).
+extend-exclude = [
+    "cloud/sources/jobspy/linkedin",
+    "cloud/sources/jobspy/indeed",
+    "cloud/sources/jobspy/shared",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# The Workday collector keeps its existing style.
+"workday_collector/**" = ["E501", "E731"]
+"tests/test_throttle_ops.py" = ["E501"]

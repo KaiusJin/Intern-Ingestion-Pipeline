@@ -1,6 +1,6 @@
 .venv/
 __pycache__/
-config/
+/config/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
@@ -13,3 +13,6 @@ logs/
 data/raw/*
 
 HANDOFF.md
+
+# Local fallback ATS board registry of the GitHub Actions collector (discovered at runtime)
+cloud/config/job_boards.json
