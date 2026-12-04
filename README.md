@@ -43,7 +43,7 @@ python -m workday_collector --out-dir data/workday --full   # new baseline: ship
 | `--out-dir` | `data/workday` | Output root |
 | `--log-file` | `<out-dir>/logs/<run_id>.log` | Opened in append mode, never truncated |
 | `--full` | off | Fetch and ship every in-scope posting and write a new baseline |
-| `--max-rps` | `4.0` (env `WORKDAY_MAX_RPS`) | Fixed request ceiling for **all** pods together |
+| `--max-rps` | `32.0` (env `WORKDAY_MAX_RPS`) | Fixed request ceiling for **all** pods together |
 | `--pod-max-rps` | `1.0` | Highest rate of one pod; halved on every 429 / challenge, +0.05 per success |
 | `--max-concurrent-pods` | `16` | Pods polled at the same time |
 | `--deadline-minutes` | `600` | Stop polling after this; remaining boards are skipped (`deadline`) |
@@ -83,7 +83,7 @@ the same run), so each pod paces itself; a fixed total ceiling caps the process.
 1. **Per-pod rate**: each pod starts at 1 req/s (`--pod-max-rps`). Every 429 or
    Cloudflare challenge halves that pod's rate (floor 0.05 req/s); every success adds
    0.05 req/s back. Other pods are not slowed. All pods together stay under
-   `--max-rps` (4 req/s).
+   `--max-rps` (32 req/s).
 2. **Plain 429**: the request is retried up to **10 times** (Retry-After wins, else
    15/30/60/90/120/180/240/300/300/300 s with jitter). Still throttled after that: the
    pod pauses 15 min and the board is retried once at the end of the pod's queue; the

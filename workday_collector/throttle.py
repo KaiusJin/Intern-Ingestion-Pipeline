@@ -55,7 +55,7 @@ CLOUDFLARE_BOARD_MAX_CHALLENGES = 20
 POD_SKIP_CONSECUTIVE_THROTTLED = 20
 
 # Pacing (requests per second).
-DEFAULT_MAX_RPS = 4.0  # fixed ceiling for the whole process
+DEFAULT_MAX_RPS = 32.0  # fixed ceiling for the whole process
 POD_MAX_RPS = 1.0  # one pod at full speed
 POD_MIN_RPS = 0.05  # one request every 20 s at worst
 POD_RECOVER_STEP = 0.05  # added to a pod's rate per success
