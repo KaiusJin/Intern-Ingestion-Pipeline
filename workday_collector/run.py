@@ -27,7 +27,6 @@ import gzip
 import hashlib
 import html
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -45,7 +44,6 @@ from workday_collector import DEFAULT_BOARDS_PATH
 from workday_collector.archive import JsonlArchive
 from workday_collector.boards import Board, load_boards, merge_boards
 from workday_collector.collector import (
-    DEFAULT_MAX_CONCURRENT_PODS,
     PAYLOAD_ERRORS,
     USER_AGENT,
     CollectorConfig,
@@ -888,7 +886,6 @@ def main(argv: list[str] | None = None) -> None:
         prog="python -m workday_collector",
         description="Collect new Workday CS internship postings and save them locally.",
     )
-    env = os.environ.get
     parser.add_argument(
         "--out-dir",
         type=Path,
@@ -905,24 +902,6 @@ def main(argv: list[str] | None = None) -> None:
         "--full",
         action="store_true",
         help="Fetch and ship every in-scope posting (a new baseline), not only new ones.",
-    )
-    parser.add_argument(
-        "--max-rps",
-        type=float,
-        default=float(env("WORKDAY_MAX_RPS", DEFAULT_MAX_RPS)),
-        help=f"Global request ceiling for all pods together (default {DEFAULT_MAX_RPS}).",
-    )
-    parser.add_argument(
-        "--max-concurrent-pods",
-        type=int,
-        default=None,
-        help=f"Pods polled at the same time (default {DEFAULT_MAX_CONCURRENT_PODS}).",
-    )
-    parser.add_argument(
-        "--pod-max-rps",
-        type=float,
-        default=POD_MAX_RPS,
-        help=f"Highest request rate of one pod; it halves on every 429 (default {POD_MAX_RPS}).",
     )
     parser.add_argument(
         "--deadline-minutes",
@@ -945,9 +924,6 @@ def main(argv: list[str] | None = None) -> None:
     summary = run_workday_collection(
         out_dir=args.out_dir,
         log_file=args.log_file,
-        max_rps=args.max_rps,
-        max_concurrent_pods=args.max_concurrent_pods,
-        pod_max_rps=args.pod_max_rps,
         deadline_minutes=args.deadline_minutes or None,
         retention_days=args.retention_days,
         ignore_backoff=args.ignore_backoff,
