@@ -10,15 +10,11 @@ from pathlib import Path
 
 import psycopg
 
-from cloud.campaign import run
-from cloud.config import DEFAULT_PLAN_PATH
 from cloud.ops.report import assess, publish_ops, redact, write_step_summary
 from cloud.ops.stats import collect_db_stats
+from cloud.parallel import run_from_artifacts
 from cloud.publish.feed import publish, r2_from_env
-from cloud.storage.checkpoint import QueryCheckpoint
 from cloud.storage.maintenance import acquire_campaign_lock, maintain
-
-CONFIG = DEFAULT_PLAN_PATH
 
 
 def signal_outcome(result) -> None:
@@ -47,7 +43,8 @@ def main(argv=None):
     parser.add_argument(
         "--from-artifacts",
         type=Path,
-        help="publish the shards collected by cloud.parallel instead of collecting here",
+        required=True,
+        help="publish the shards collected by cloud.parallel",
     )
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     # These are workflow-only credentials. Desktop code imports neither boto3 nor this module.
@@ -67,14 +64,7 @@ def main(argv=None):
             publish_ops(store, report)
 
         try:
-            if args.from_artifacts is not None:
-                from cloud.parallel import run_from_artifacts
-
-                checkpoint = None
-                result = asyncio.run(run_from_artifacts(args.from_artifacts, 250))
-            else:
-                checkpoint = QueryCheckpoint(db, CONFIG)
-                result = asyncio.run(run(CONFIG, 250, checkpoint=checkpoint))
+            result = asyncio.run(run_from_artifacts(args.from_artifacts, 250))
         except Exception as error:
             report = {
                 "status": "error",
@@ -101,8 +91,6 @@ def main(argv=None):
             finish_report(report)
             raise RuntimeError("Public job collection failed")
         try:
-            if checkpoint is not None:
-                checkpoint.clear()
             archived = maintain(db)
             manifest = publish(db, store)
         except Exception as error:

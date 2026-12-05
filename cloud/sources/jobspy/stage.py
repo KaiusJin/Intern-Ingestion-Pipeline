@@ -7,7 +7,6 @@ import random
 import re
 import time
 from collections import Counter
-from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from cloud.console import log
@@ -20,7 +19,6 @@ from cloud.sources.jobspy.adapter import (
     scrape_checked,
 )
 from cloud.sources.jobspy.shared.exception import LinkedInRateLimitException
-from cloud.storage.collection_cache import CollectionCacheRepository
 
 _RETRYABLE_HTTP_STATUSES = {408, 425, 429}
 # A LinkedIn 429 never fails a query: wait out the gate's cooldown (bounded
@@ -68,7 +66,6 @@ async def collect_queries(
     max_retries: int = 3,
     defer_linkedin_descriptions: bool = False,
     hours_old_override: int | None = None,
-    checkpoint=None,
     deadline: float | None = None,
 ) -> tuple[list[NormalizedJob], list[str], dict[str, int]]:
     """Run every planned query.
@@ -97,10 +94,8 @@ async def collect_queries(
 
     async def _collect_query(definition: dict[str, Any], source: str, task_idx: int) -> None:
         async with semaphore:
-            key = (definition["name"], source)
-            cached = checkpoint.completed.get(key) if checkpoint is not None else None
             async with lock:
-                source_disabled = cached is None and source in disabled_sources
+                source_disabled = source in disabled_sources
                 if source_disabled:
                     stats["skipped"] += 1
                     stats[f"{source}_skipped"] += 1
@@ -120,10 +115,10 @@ async def collect_queries(
             page_size = definition.get("page_size_by_source", {}).get(
                 source, definition.get("page_size", 25)
             )
-            query_jobs: list[NormalizedJob] = [] if cached is None else cached
+            query_jobs: list[NormalizedJob] = []
             query_has_failed = False
 
-            while cached is None and offset < maximum:
+            while offset < maximum:
                 requested = min(page_size, maximum - offset)
                 values = dict(definition["query"])
                 overrides = values.pop("source_overrides", {})
@@ -243,9 +238,6 @@ async def collect_queries(
                     # for the remainder would page through the whole query again.
                     break
 
-            if checkpoint is not None and cached is None and not query_has_failed:
-                await asyncio.to_thread(checkpoint.save, key, query_jobs)
-
             async with lock:
                 if query_has_failed:
                     stats["failed"] += 1
@@ -279,74 +271,25 @@ async def collect_queries(
     return list(collected.values()), failures, stats
 
 
-def linkedin_details_enabled(definitions: list[dict[str, Any]]) -> bool:
-    for definition in definitions:
-        if not definition.get("enabled", True) or "linkedin" not in definition["sites"]:
-            continue
-        values = dict(definition["query"])
-        overrides = values.pop("source_overrides", {})
-        values.update(overrides.get("linkedin", {}))
-        if values.get("linkedin_fetch_description", False):
-            return True
-    return False
-
-
 async def hydrate_linkedin_descriptions(
     jobs: list[NormalizedJob],
-    cache: CollectionCacheRepository | None,
     *,
-    ttl_seconds: int,
     concurrency: int,
-    fetch: bool = True,
-    skip_fingerprints: frozenset[str] = frozenset(),
     deadline: float | None = None,
 ) -> tuple[list[NormalizedJob], dict[str, int]]:
-    """Reuse fresh LinkedIn JDs and fetch each remaining source ID only once.
-
-    Parallel runs pass ``cache=None``: LinkedIn shards fetch the JD of every
-    new card (IDs seen in the last 24 h are already discarded), and the
-    ``linkedin-details`` step retries whatever is still missing. Single-process
-    runs use the database cache. Jobs that already carry a description are left
-    untouched.
-    """
-
+    """Fetch LinkedIn detail JDs for cards missing a description until ``deadline``."""
     linkedin_jobs = [job for job in jobs if job.source == "linkedin" and not job.description]
-    cached = (
-        await cache.linkedin_details([job.source_fingerprint for job in linkedin_jobs])
-        if cache is not None
-        else {}
-    )
-    fresh_since = datetime.now(UTC) - timedelta(seconds=max(0, ttl_seconds))
     hydrated: dict[str, NormalizedJob] = {}
-    cache_hits = 0
-    for job in linkedin_jobs:
-        entry = cached.get(job.source_fingerprint)
-        if (
-            entry is None
-            or entry.details_fetched_at < fresh_since
-            or not _linkedin_card_matches_cache(job, entry.payload)
-        ):
-            continue
-        hydrated[job.source_fingerprint] = merge_linkedin_details(
-            job,
-            entry.payload,
-            fetched_at=entry.details_fetched_at,
-        )
-        cache_hits += 1
-
     semaphore = asyncio.Semaphore(max(1, concurrency))
     fetched = 0
     failed = 0
-    stale_fallbacks = 0
     counter_lock = asyncio.Lock()
     unfinished = 0
     rate_limit_waits = 0
     past_deadline = False
 
     async def _fetch(job: NormalizedJob) -> None:
-        nonlocal fetched, failed, stale_fallbacks, unfinished, rate_limit_waits, past_deadline
-        if job.source_fingerprint in hydrated or job.source_fingerprint in skip_fingerprints:
-            return
+        nonlocal fetched, failed, unfinished, rate_limit_waits, past_deadline
         if not job.source_job_id:
             async with counter_lock:
                 failed += 1
@@ -386,41 +329,20 @@ async def hydrate_linkedin_descriptions(
             async with counter_lock:
                 fetched += 1
         else:
-            stale = cached.get(job.source_fingerprint)
-            if stale is not None:
-                hydrated[job.source_fingerprint] = merge_linkedin_details(
-                    job,
-                    stale.payload,
-                    fetched_at=stale.details_fetched_at,
-                )
-                async with counter_lock:
-                    stale_fallbacks += 1
             async with counter_lock:
                 if ran_out:
                     unfinished += 1
                 else:
                     failed += 1
 
-    if fetch:
-        await asyncio.gather(*[_fetch(job) for job in linkedin_jobs])
+    await asyncio.gather(*[_fetch(job) for job in linkedin_jobs])
     merged_jobs = [hydrated.get(job.source_fingerprint, job) for job in jobs]
     return merged_jobs, {
-        "linkedin_detail_cache_hits": cache_hits,
         "linkedin_detail_fetched": fetched,
         "linkedin_detail_failed": failed,
-        "linkedin_detail_stale_fallbacks": stale_fallbacks,
         "linkedin_detail_unfinished": unfinished,
         "linkedin_detail_rate_limit_waits": rate_limit_waits,
     }
-
-
-def _linkedin_card_matches_cache(job: NormalizedJob, payload: dict[str, Any]) -> bool:
-    for field in ("title", "company", "location"):
-        current = job.raw.get(field)
-        previous = payload.get(field)
-        if current not in (None, "") and previous not in (None, "") and current != previous:
-            return False
-    return True
 
 
 def _record_score(job: NormalizedJob) -> tuple[int, int]:

@@ -12,19 +12,24 @@ from time import perf_counter
 from psycopg_pool import AsyncConnectionPool
 
 from cloud.console import log
-from cloud.pipeline.recruiting_term import (
-    RecruitingTermEnrichmentStats,
-    enrich_recruiting_terms,
-)
-from cloud.pipeline.salary import (
-    SalaryEnrichmentStats,
-    enrich_missing_salaries,
-)
 from cloud.storage.jobs import DedupeTimings, JobIngestionRepository
-from cloud.storage.recruiting_term import RecruitingTermRepository
-from cloud.storage.salary import SalaryRepository
 from ingestion_domain.jobs import canonical_job_from_normalized
 from ingestion_domain.normalized_job import NormalizedJob
+
+
+@dataclass(frozen=True, slots=True)
+class SalaryEnrichmentStats:
+    structured: int = 0
+    regex: int = 0
+    not_found: int = 0
+    failed: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class RecruitingTermEnrichmentStats:
+    regex: int = 0
+    not_found: int = 0
+    failed: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +50,7 @@ async def run_ingestion_pipeline(
     timings: DedupeTimings | None = None,
     after_persist: Callable[[Counter[str]], None] | None = None,
 ) -> IngestionPipelineReport:
-    """Canonicalize, persist and enrich one already-collected job set."""
+    """Canonicalize, deduplicate, finalize (classify/salary/term) and persist in batches."""
 
     if timings is None:
         timings = DedupeTimings()
@@ -54,16 +59,18 @@ async def run_ingestion_pipeline(
     total = len(jobs)
     batches = (total + batch_size - 1) // batch_size
     log(f"Ingestion started: {total} records, {batches} batches of up to {batch_size}")
-    canonical_jobs = []
+    structured_salaries = 0
     pipeline_outcomes = outcomes if outcomes is not None else Counter()
     for offset in range(0, total, batch_size):
         batch_started = perf_counter()
         with timings.measure("normalize"):
             batch = [
-                await asyncio.to_thread(canonical_job_from_normalized, job, scraped_at=scraped_at)
+                await asyncio.to_thread(
+                    canonical_job_from_normalized, job, scraped_at=scraped_at, classify=False
+                )
                 for job in jobs[offset : offset + batch_size]
             ]
-        canonical_jobs.extend(batch)
+        structured_salaries += sum(job.salary is not None for job in batch)
         persisted = await repository.ingest_batch(run_id=run_id, jobs=batch, scraped_at=scraped_at)
         pipeline_outcomes.update(persisted)
         processed = offset + len(batch)
@@ -78,16 +85,17 @@ async def run_ingestion_pipeline(
     if after_persist is not None:
         after_persist(pipeline_outcomes)
 
-    enriched_salary = await enrich_missing_salaries(SalaryRepository(pool), jobs)
+    enrichment = getattr(repository, "enrichment_counts", Counter())
     salary = SalaryEnrichmentStats(
-        structured=sum(job.salary is not None for job in canonical_jobs),
-        regex=enriched_salary.regex,
-        not_found=enriched_salary.not_found,
-        failed=enriched_salary.failed,
+        structured=structured_salaries,
+        regex=enrichment["salary_regex"],
+        not_found=enrichment["salary_not_found"],
+        failed=0,
     )
-    recruiting_term = await enrich_recruiting_terms(
-        RecruitingTermRepository(pool),
-        [job.source_fingerprint for job in jobs],
+    recruiting_term = RecruitingTermEnrichmentStats(
+        regex=enrichment["term_regex"],
+        not_found=enrichment["term_not_found"],
+        failed=0,
     )
     return IngestionPipelineReport(
         outcomes=pipeline_outcomes,

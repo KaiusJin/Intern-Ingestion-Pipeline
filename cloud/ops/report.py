@@ -324,7 +324,6 @@ def history_row(report: dict[str, Any]) -> dict[str, Any]:
         "db_live": database.get("jobs_live"),
         "db_total": database.get("jobs_total"),
         "db_new": database.get("jobs_new_this_run"),
-        "db_closed": database.get("jobs_closed_this_run"),
         "db_archived": database.get("jobs_archived_this_run"),
         "db_bytes": database.get("database_bytes"),
         "feed_jobs": (report.get("feed") or {}).get("snapshot_jobs"),

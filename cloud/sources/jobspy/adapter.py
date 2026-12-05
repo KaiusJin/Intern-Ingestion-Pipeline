@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from contextlib import suppress
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from enum import Enum
 from typing import Any, Literal
 
@@ -20,7 +20,6 @@ from cloud.sources.jobspy.shared.model import DescriptionFormat
 from cloud.sources.jobspy.shared.util import desired_order
 from cloud.sources.work_mode import source_work_mode
 from ingestion_domain.normalized_job import (
-    CompanyDetails,
     NormalizedJob,
     Salary,
     build_source_fingerprint,
@@ -28,7 +27,6 @@ from ingestion_domain.normalized_job import (
 )
 
 __all__ = [
-    "CompanyDetails",
     "NormalizedJob",
     "Salary",
     "build_source_fingerprint",
@@ -97,8 +95,6 @@ class JobSpyQuery(BaseModel):
 
 class ScrapeResult(BaseModel):
     query: JobSpyQuery
-    raw_columns: list[str]
-    raw_row_count: int
     jobs: list[NormalizedJob]
 
 
@@ -128,12 +124,7 @@ def scrape_and_normalize(query: JobSpyQuery) -> tuple[pd.DataFrame, ScrapeResult
     stable_frame = stabilize_jobspy_frame(frame)
     records = dataframe_to_records(stable_frame)
     jobs = [normalize_record(record, known_country=query.country_indeed) for record in records]
-    return stable_frame, ScrapeResult(
-        query=query,
-        raw_columns=list(stable_frame.columns),
-        raw_row_count=len(stable_frame),
-        jobs=jobs,
-    )
+    return stable_frame, ScrapeResult(query=query, jobs=jobs)
 
 
 def scrape_checked(query: JobSpyQuery):
@@ -262,7 +253,6 @@ def normalize_record(
         work_mode=source_work_mode(record.get("work_mode")),
         description=optional_text(record.get("description")),
         salary=salary,
-        raw=record,
     )
 
 
@@ -279,13 +269,6 @@ def record_location(record: Mapping[str, Any], *, known_country: str | None = No
             text=text,
         )
     return parse_location(text, known_country=known_country)
-
-
-LINKEDIN_DETAIL_FIELDS: tuple[str, ...] = (
-    "description",
-    "job_level",
-    "job_url_direct",
-)
 
 
 def fetch_linkedin_details(
@@ -306,34 +289,16 @@ def fetch_linkedin_details(
 def merge_linkedin_details(
     job: NormalizedJob,
     details: dict[str, Any],
-    *,
-    fetched_at: datetime | None = None,
 ) -> NormalizedJob:
-    """Overlay cached/fresh detail fields while retaining current search-card metadata."""
-
-    raw = dict(job.raw)
-    for field in LINKEDIN_DETAIL_FIELDS:
-        value = details.get(field)
-        if value is not None and value != "":
-            raw[field] = clean_scalar(value)
-    merged = normalize_record(raw)
-    return merged.model_copy(
-        update={
-            "location": job.location if job.location.normalized else merged.location,
-            "details_fetched_at": fetched_at or datetime.now(UTC),
-        }
-    )
-
-
-def split_multi_value(value: Any) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
-    if isinstance(value, Iterable) and not isinstance(value, (bytes, dict)):
-        return [str(item).strip() for item in value if str(item).strip()]
-    text = str(value).strip()
-    return [text] if text else []
+    """Overlay detail description and direct URL onto a search-card job."""
+    updates: dict[str, Any] = {}
+    description = optional_text(clean_scalar(details.get("description")))
+    if description is not None:
+        updates["description"] = description
+    direct_url = optional_text(clean_scalar(details.get("job_url_direct")))
+    if direct_url is not None:
+        updates["direct_url"] = direct_url
+    return job.model_copy(update=updates) if updates else job
 
 
 def optional_text(value: Any) -> str | None:
@@ -364,23 +329,3 @@ def optional_float(value: Any) -> float | None:
     if value is None or value == "":
         return None
     return float(value)
-
-
-def optional_int(value: Any) -> int | None:
-    if value is None or value == "":
-        return None
-    return int(value)
-
-
-def optional_bool(value: Any) -> bool | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in {"true", "1", "yes"}:
-            return True
-        if lowered in {"false", "0", "no"}:
-            return False
-    return bool(value)

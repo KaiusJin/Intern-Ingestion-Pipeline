@@ -15,7 +15,7 @@ from cloud.sources.job_boards import (
     collect_ats_jobs,
     load_boards,
 )
-from cloud.sources.job_boards.boards import boards_from_listings, save_boards
+from cloud.sources.job_boards.boards import save_boards
 from cloud.sources.job_boards.providers import (
     Scope,
     fetch_ashby,
@@ -58,14 +58,18 @@ def test_board_from_url(url, expected):
 
 
 def test_registry_round_trip_merges_case_insensitively(tmp_path: Path):
-    listings = [
-        {"url": "https://jobs.ashbyhq.com/OpenAI/1", "company_name": "OpenAI"},
-        {"url": "https://jobs.ashbyhq.com/openai/2", "company_name": ""},
-        {"url": "https://jobs.lever.co/acme/3", "company_name": "Acme"},
-        {"url": "https://example.com/careers", "company_name": "Nope"},
+    boards_in = [
+        b
+        for url, company in [
+            ("https://jobs.ashbyhq.com/OpenAI/1", "OpenAI"),
+            ("https://jobs.ashbyhq.com/openai/2", ""),
+            ("https://jobs.lever.co/acme/3", "Acme"),
+            ("https://example.com/careers", "Nope"),
+        ]
+        if (b := board_from_url(url, company)) is not None
     ]
     path = tmp_path / "boards.json"
-    save_boards(path, boards_from_listings(listings), note="test")
+    save_boards(path, boards_in, note="test")
     boards = load_boards(path)
     assert [(b.provider, b.token, b.company) for b in boards] == [
         ("ashby", "OpenAI", "OpenAI"),
@@ -170,6 +174,36 @@ def test_greenhouse_fetches_content_only_for_matches():
 
 def test_greenhouse_missing_board():
     assert fetch_greenhouse(Board("greenhouse", "gone"), FakeGet({}), Scope()).exists is False
+
+
+def test_greenhouse_skips_seen_ids_without_fetching_details():
+    base = "https://boards-api.greenhouse.io/v1/boards/acme/jobs"
+    get = FakeGet(
+        {
+            base: {
+                "jobs": [
+                    {
+                        "id": 1,
+                        "title": "Software Engineer Intern",
+                        "absolute_url": "https://acme.com/j/1",
+                        "location": {"name": "Toronto, ON"},
+                    },
+                    {
+                        "id": 2,
+                        "title": "Software Engineer Intern",
+                        "absolute_url": "https://acme.com/j/2",
+                        "location": {"name": "Toronto, ON"},
+                    },
+                ]
+            },
+            f"{base}/2": {"content": "<p>New role</p>"},
+        }
+    )
+    result = fetch_greenhouse(
+        Board("greenhouse", "acme"), get, Scope(seen_greenhouse_ids=frozenset({"1"}))
+    )
+    assert [job.source_job_id for job in result.jobs] == ["2"]
+    assert get.calls == [base, f"{base}/2"]
 
 
 def test_lever_uses_country_and_commitment():

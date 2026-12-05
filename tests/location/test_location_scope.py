@@ -2,19 +2,26 @@
 
 import pytest
 
-from workday_collector.location import (
-    in_scope,
-    is_remote_location,
-    parse_places,
-    primary_location,
-    remote_location,
-    resolve_location,
+from cloud import location as cloud_location
+from cloud.location import text as cloud_location_text
+from workday_collector import location as workday_location
+from workday_collector.location import text as workday_location_text
+
+
+@pytest.fixture(
+    params=[
+        (cloud_location, cloud_location_text),
+        (workday_location, workday_location_text),
+    ],
+    ids=["cloud", "workday"],
 )
-from workday_collector.location.text import split_places
+def loc_pair(request):
+    return request.param
 
 
-def test_structured_fields_are_trusted():
-    location = resolve_location(city="Toronto", region="ON", country="CA")
+def test_structured_fields_are_trusted(loc_pair):
+    loc, _ = loc_pair
+    location = loc.resolve_location(city="Toronto", region="ON", country="CA")
     assert (location.city, location.region_code, location.country_code) == (
         "Toronto",
         "ON",
@@ -22,23 +29,27 @@ def test_structured_fields_are_trusted():
     )
 
 
-def test_structured_region_name_and_country_name():
-    location = resolve_location(city="Toronto", region="Ontario", country="Canada")
+def test_structured_region_name_and_country_name(loc_pair):
+    loc, _ = loc_pair
+    location = loc.resolve_location(city="Toronto", region="Ontario", country="Canada")
     assert (location.region_code, location.country_code) == ("ON", "CA")
 
 
-def test_structured_country_fills_in_from_text():
-    location = resolve_location(country="United Kingdom", text="London")
+def test_structured_country_fills_in_from_text(loc_pair):
+    loc, _ = loc_pair
+    location = loc.resolve_location(country="United Kingdom", text="London")
     assert (location.city, location.country_code) == ("London", "GB")
 
 
-def test_structured_two_letter_country_is_a_country():
+def test_structured_two_letter_country_is_a_country(loc_pair):
+    loc, _ = loc_pair
     # In a country field "IL" is Israel; in free text it would be Illinois.
-    assert resolve_location(country="IL").country_code == "IL"
+    assert loc.resolve_location(country="IL").country_code == "IL"
 
 
-def test_structured_unknown_city_keeps_the_fields():
-    location = resolve_location(city="Smallville", region="KS", country="US")
+def test_structured_unknown_city_keeps_the_fields(loc_pair):
+    loc, _ = loc_pair
+    location = loc.resolve_location(city="Smallville", region="KS", country="US")
     assert (location.city, location.region_code, location.country_code) == (
         "Smallville",
         "KS",
@@ -46,12 +57,14 @@ def test_structured_unknown_city_keeps_the_fields():
     )
 
 
-def test_structured_remote_city():
-    assert is_remote_location(resolve_location(city="Remote", country="US"))
+def test_structured_remote_city(loc_pair):
+    loc, _ = loc_pair
+    assert loc.is_remote_location(loc.resolve_location(city="Remote", country="US"))
 
 
-def test_structured_without_country_parses_the_parts():
-    location = resolve_location(
+def test_structured_without_country_parses_the_parts(loc_pair):
+    loc, _ = loc_pair
+    location = loc.resolve_location(
         city="Austin", region=None, country=None, text="Austin, TX"
     )
     assert (location.region_code, location.country_code) == ("TX", "US")
@@ -77,8 +90,9 @@ def test_structured_without_country_parses_the_parts():
         ("Multiple Locations", []),
     ],
 )
-def test_split_places(text, expected):
-    assert split_places(text) == expected
+def test_split_places(loc_pair, text, expected):
+    _, text_mod = loc_pair
+    assert text_mod.split_places(text) == expected
 
 
 @pytest.mark.parametrize(
@@ -90,16 +104,19 @@ def test_split_places(text, expected):
         (["Seattle, San Francisco, New York City"], ("US", "WA")),
     ],
 )
-def test_primary_location_is_first_in_scope(texts, expected):
-    location = primary_location(parse_places(texts))
+def test_primary_location_is_first_in_scope(loc_pair, texts, expected):
+    loc, _ = loc_pair
+    location = loc.primary_location(loc.parse_places(texts))
     assert location is not None
     assert (location.country_code, location.region_code) == expected
 
 
-def test_out_of_scope_posting_has_no_primary_location():
-    assert primary_location(parse_places(["London, UK", "Bangalore, India"])) is None
+def test_out_of_scope_posting_has_no_primary_location(loc_pair):
+    loc, _ = loc_pair
+    assert loc.primary_location(loc.parse_places(["London, UK", "Bangalore, India"])) is None
 
 
-def test_remote_is_always_in_scope():
-    assert in_scope(remote_location())
-    assert in_scope(parse_places(["Remote - UK"])[0])
+def test_remote_is_always_in_scope(loc_pair):
+    loc, _ = loc_pair
+    assert loc.in_scope(loc.remote_location())
+    assert loc.in_scope(loc.parse_places(["Remote - UK"])[0])

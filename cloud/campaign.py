@@ -16,19 +16,9 @@ from typing import Any
 from cloud.console import log
 from cloud.ops.monitor import build_source_monitor, source_group
 from cloud.pipeline.ingest import run_ingestion_pipeline
-from cloud.planning.collection_catalog import expand_collection_catalog
-from cloud.planning.sweep import collection_hours_window
 from cloud.sources.job_boards.details import fetch_descriptions
 from cloud.sources.job_boards.simplify import SimplifyListing, gap_fill_jobs
-from cloud.sources.job_boards.stage import collect_job_boards
-from cloud.sources.jobspy.stage import (
-    collect_queries,
-    hydrate_linkedin_descriptions,
-    linkedin_details_enabled,
-)
-from cloud.storage.collection_cache import CollectionCacheRepository
 from cloud.storage.jobs import DedupeTimings, JobIngestionRepository
-from ingestion_domain.config import Settings
 from ingestion_domain.db import Database
 from ingestion_domain.normalized_job import NormalizedJob
 
@@ -71,138 +61,6 @@ class CampaignResult:
         }
 
 
-async def run(
-    config_path: Path,
-    batch_size: int,
-    concurrency: int = 4,
-    max_retries: int = 3,
-    *,
-    checkpoint=None,
-) -> CampaignResult:
-    start_time = time.monotonic()
-    raw_config = json.loads(config_path.read_text(encoding="utf-8"))
-    definitions = expand_collection_catalog(raw_config)
-    defaults = raw_config.get("defaults", {}) if isinstance(raw_config, dict) else {}
-    recent_hours = int(os.getenv("WCFI_COLLECTION_RECENT_HOURS", defaults.get("recent_hours", 48)))
-    full_sweep_every = int(
-        os.getenv(
-            "WCFI_COLLECTION_FULL_SWEEP_EVERY",
-            defaults.get("full_sweep_every", 30),
-        )
-    )
-
-    database = Database(Settings.from_env())
-    await database.open()
-    failures: list[str] = []
-    query_stats: dict[str, int] = {}
-    try:
-        collection_cache = CollectionCacheRepository(database.pool)
-        completed_campaigns = await collection_cache.completed_campaign_count(config_path.name)
-        hours_old = collection_hours_window(
-            completed_campaigns,
-            recent_hours=recent_hours,
-            full_sweep_every=full_sweep_every,
-        )
-        sweep_number = completed_campaigns + 1
-        sweep_mode = "full" if hours_old is None else f"recent-{hours_old}h"
-        log(
-            f"Collection sweep #{sweep_number}: mode={sweep_mode}, "
-            f"full sweep every {full_sweep_every} completed campaigns"
-        )
-
-        # Stage 1a: collect provider list pages first. LinkedIn details are deferred
-        # until IDs have been deduplicated across every keyword query.
-        collection_started = time.monotonic()
-        defer_linkedin = linkedin_details_enabled(definitions)
-        if checkpoint is not None:
-            checkpoint.restore(sweep_number)
-        normalized_jobs, failures, query_stats = await collect_queries(
-            definitions,
-            concurrency=concurrency,
-            max_retries=max_retries,
-            defer_linkedin_descriptions=defer_linkedin,
-            hours_old_override=hours_old,
-            checkpoint=checkpoint,
-            # Single-process mode: LinkedIn waits out 429s for at most this long.
-            deadline=collection_started + float(defaults.get("linkedin_budget_seconds", 3600)),
-        )
-        query_stats.update(
-            {
-                "full_sweep": int(hours_old is None),
-                "recent_hours": hours_old or 0,
-                "sweep_number": sweep_number,
-            }
-        )
-
-        if defer_linkedin:
-            normalized_jobs, detail_stats = await hydrate_linkedin_descriptions(
-                normalized_jobs,
-                collection_cache,
-                ttl_seconds=int(
-                    os.getenv(
-                        "WCFI_LINKEDIN_DETAIL_TTL_SECONDS",
-                        defaults.get("linkedin_detail_ttl_seconds", 86_400),
-                    )
-                ),
-                concurrency=int(
-                    os.getenv(
-                        "WCFI_LINKEDIN_DETAIL_CONCURRENCY",
-                        defaults.get("linkedin_detail_concurrency", 4),
-                    )
-                ),
-                deadline=time.monotonic()
-                + float(defaults.get("linkedin_detail_budget_seconds", 1800)),
-            )
-            query_stats.update(detail_stats)
-            log(
-                "LinkedIn detail stage complete: "
-                f"cached={detail_stats['linkedin_detail_cache_hits']}, "
-                f"fetched={detail_stats['linkedin_detail_fetched']}, "
-                f"failed={detail_stats['linkedin_detail_failed']}, "
-                f"stale_fallbacks={detail_stats['linkedin_detail_stale_fallbacks']}"
-            )
-        ats_jobs, ats_stats, simplify_listings = await collect_job_boards(config_path, defaults)
-        normalized_jobs = [*normalized_jobs, *ats_jobs]
-        query_stats.update(ats_stats)
-        normalized_jobs, monitor = finalize_sources(
-            normalized_jobs,
-            simplify_listings,
-            query_stats,
-            detail_budget_seconds=float(
-                (defaults.get("ats") or {}).get("simplify_detail_budget_seconds", 600)
-            ),
-        )
-
-        collection_seconds = time.monotonic() - collection_started
-        log(
-            f"Collection stage complete in {collection_seconds:.1f}s: "
-            f"{len(normalized_jobs)} unique source records "
-            f"(queries succeeded={query_stats['succeeded']}, "
-            f"failed={query_stats['failed']}, retried={query_stats['retried']})"
-        )
-        sweep = SweepInfo(sweep_number, sweep_mode, hours_old)
-        result = await persist_collection(
-            database,
-            config_path=config_path,
-            plan_count=len(definitions),
-            sweep=sweep,
-            normalized_jobs=normalized_jobs,
-            failures=failures,
-            query_stats=query_stats,
-            monitor=monitor,
-            batch_size=batch_size,
-            start_time=start_time,
-        )
-    finally:
-        await database.close()
-
-    if failures:
-        log(f"Source failures encountered: {len(failures)}", level="WARN")
-        for failure in failures:
-            log(f"- {failure}", level="WARN")
-    return result
-
-
 def describe_gap_fill(
     fill: list[NormalizedJob], budget_seconds: float, query_stats: dict[str, int]
 ) -> list[NormalizedJob]:
@@ -226,27 +84,6 @@ class SweepInfo:
     number: int
     mode: str
     hours_old: int | None
-
-
-def finalize_sources(
-    normalized_jobs: list[NormalizedJob],
-    simplify_listings: list[SimplifyListing],
-    query_stats: dict[str, int],
-    *,
-    detail_budget_seconds: float = 600.0,
-) -> tuple[list[NormalizedJob], dict[str, Any]]:
-    """Measure SimplifyJobs coverage, then add the listings no source collected.
-
-    Gap-fill jobs get their description from the employer's posting (ATS API or
-    the page's JobPosting JSON-LD) within ``detail_budget_seconds``.
-    """
-    fill, monitor = simplify_gap_fill(
-        normalized_jobs,
-        simplify_listings,
-        query_stats,
-        detail_budget_seconds=detail_budget_seconds,
-    )
-    return [*normalized_jobs, *fill], monitor
 
 
 def simplify_gap_fill(
@@ -344,8 +181,7 @@ async def persist_collection(
         term = pipeline.recruiting_term
         log(
             f"Recruiting term stages complete: regex={term.regex}, "
-            f"not_found={term.not_found}, "
-            f"cached={term.skipped_cached}, failed={term.failed}"
+            f"not_found={term.not_found}, failed={term.failed}"
         )
 
         await repository.finish_run(
@@ -379,7 +215,6 @@ async def persist_collection(
             recruiting_term_stats={
                 "regex": term.regex,
                 "not_found": term.not_found,
-                "cached": term.skipped_cached,
                 "failed": term.failed,
             },
             query_stats=query_stats,

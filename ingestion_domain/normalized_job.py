@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import date, datetime
+from datetime import date
 from enum import StrEnum
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -28,19 +28,6 @@ class Salary(BaseModel):
     source: str | None = None
 
 
-class CompanyDetails(BaseModel):
-    industry: str | None = None
-    url: str | None = None
-    direct_url: str | None = None
-    logo_url: str | None = None
-    addresses: str | None = None
-    employee_count_label: str | None = None
-    revenue_label: str | None = None
-    description: str | None = None
-    rating: float | None = None
-    reviews_count: int | None = None
-
-
 class NormalizedJob(BaseModel):
     """Stable provider-independent input used by canonicalization."""
 
@@ -51,22 +38,12 @@ class NormalizedJob(BaseModel):
     direct_url: str | None = None
     title: str
     company_name: str | None = None
-    ats_board: str | None = None
     location: Location = Field(default_factory=Location)
     date_posted: date | None = None
-    employment_types: list[str] = Field(default_factory=list)
-    is_remote: bool = False
-    job_function: str | None = None
     description: str | None = None
-    contact_emails: list[str] = Field(default_factory=list)
     salary: Salary | None = None
-    company: CompanyDetails = Field(default_factory=CompanyDetails)
-    source_skills: list[str] = Field(default_factory=list)
-    vacancy_count: int | None = None
-    work_from_home_type: str | None = None
     # The work mode as the source states it; None lets derive_work_mode infer it.
     work_mode: WorkMode | None = None
-    details_fetched_at: datetime | None = None
     raw: dict[str, Any] = Field(default_factory=dict)
 
 

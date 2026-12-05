@@ -107,17 +107,6 @@ class CompensationInterval(Enum):
     DAILY = "daily"
     HOURLY = "hourly"
 
-    @classmethod
-    def get_interval(cls, pay_period):
-        interval_mapping = {
-            "YEAR": cls.YEARLY,
-            "HOUR": cls.HOURLY,
-        }
-        if pay_period in interval_mapping:
-            return interval_mapping[pay_period].value
-        else:
-            return cls[pay_period].value if pay_period in cls.__members__ else None
-
 
 class Compensation(BaseModel):
     interval: Optional[CompensationInterval] = None
@@ -141,13 +130,8 @@ class JobPost(BaseModel):
 
     description: str | None = None
 
-    job_type: list[JobType] | None = None
     compensation: Compensation | None = None
     date_posted: date | None = None
-    listing_type: str | None = None
-
-    # LinkedIn specific
-    job_level: str | None = None
 
     # Indeed specific: the work mode its own attributes state
     work_mode: str | None = None
@@ -181,8 +165,6 @@ class ScraperInput(BaseModel):
     linkedin_fetch_description: bool = False
     linkedin_company_ids: list[int] | None = None
     description_format: DescriptionFormat | None = DescriptionFormat.MARKDOWN
-
-    request_timeout: int = 60
 
     results_wanted: int = 15
     hours_old: int | None = None

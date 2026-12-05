@@ -4,24 +4,20 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
-from typing import Any
 
 from pydantic import BaseModel, Field
 
 from ingestion_domain.classification import (
     JobCategory,
-    OpportunityType,
-    ScheduleType,
     classify_job,
 )
 from ingestion_domain.location import Location
 from ingestion_domain.normalization import (
-    annualize_salary,
     default_salary_currency,
     ensure_utc,
     hash_text,
+    hourly_salary,
     normalize_company,
-    normalize_employment_types,
     normalize_job_description,
     normalize_text,
     normalize_title,
@@ -37,38 +33,23 @@ from ingestion_domain.salary import validated_salary
 
 
 class SalaryRange(BaseModel):
-    interval: str | None = None
+    """Hourly salary range (all intervals normalized to $/hour)."""
+
     minimum: Decimal | None = None
     maximum: Decimal | None = None
-    currency: str | None = None
-    source: str | None = None
-    annualized_minimum: Decimal | None = None
-    annualized_maximum: Decimal | None = None
 
 
 class CompanyProfile(BaseModel):
     name: str | None = None
     normalized_name: str = ""
-    industry: str | None = None
-    website_url: str | None = None
-    source_url: str | None = None
-    logo_url: str | None = None
-    addresses: str | None = None
-    employee_count_label: str | None = None
-    revenue_label: str | None = None
-    description: str | None = None
 
 
 class IngestionSource(BaseModel):
     source: str
     source_job_id: str | None = None
     source_url: str
-    canonical_source_url: str
     direct_url: str | None = None
-    canonical_direct_url: str | None = None
     source_fingerprint: str
-    details_fetched_at: datetime | None = None
-    payload: dict[str, Any]
 
 
 class DedupeKeys(BaseModel):
@@ -86,25 +67,13 @@ class CanonicalJobInput(BaseModel):
     company: CompanyProfile
     location: Location
     work_mode: WorkMode
-    employment_types: list[str] = Field(default_factory=list)
-    primary_employment_type: str | None = None
-    opportunity_type: OpportunityType
-    schedule_types: list[ScheduleType] = Field(default_factory=list)
-    primary_schedule_type: ScheduleType
     job_category: JobCategory
     job_subcategories: list[str] = Field(default_factory=list)
     skill_tags: list[str] = Field(default_factory=list)
-    requirement_tags: list[str] = Field(default_factory=list)
-    display_tags: list[str] = Field(default_factory=list)
-    classification_version: int
     date_posted: date | None = None
     published_sort_at: datetime
-    job_function: str | None = None
     description: str | None = None
     salary: SalaryRange | None = None
-    source_skills: list[str] = Field(default_factory=list)
-    contact_emails: list[str] = Field(default_factory=list)
-    vacancy_count: int | None = None
     dedupe: DedupeKeys
     source: IngestionSource
     first_seen_at: datetime
@@ -114,7 +83,7 @@ def canonical_job_from_normalized(
     job: NormalizedJob,
     *,
     scraped_at: datetime | None = None,
-    cached_salary: SalaryRange | None = None,
+    classify: bool = True,
 ) -> CanonicalJobInput:
     """Convert a source-neutral posting into the long-lived business contract.
 
@@ -128,7 +97,6 @@ def canonical_job_from_normalized(
     company_key = normalize_company(job.company_name)
     location = job.location
     work_mode = derive_work_mode(job)
-    employment_types = normalize_employment_types(job.employment_types)
     description_hash = hash_text(job.description) if job.description else None
     canonical_direct_url = canonicalize_url(job.direct_url) if job.direct_url else None
     direct_url_hash = hash_text(canonical_direct_url) if canonical_direct_url else None
@@ -139,18 +107,10 @@ def canonical_job_from_normalized(
     block_company = company_key or f"unknown:{title_key}"
     block_key = hash_text(f"{block_company}|{location_key}")
 
-    salary = (
-        cached_salary.model_copy(deep=True)
-        if cached_salary is not None
-        else structured_salary_range(job.salary, country_code=location.country_code)
-    )
+    salary = structured_salary_range(job.salary, country_code=location.country_code)
 
-    classification = classify_job(
-        title=job.title,
-        description=job.description,
-        employment_types=employment_types,
-        source_skills=job.source_skills,
-        work_mode=work_mode.value,
+    classification = (
+        classify_job(title=job.title, description=job.description) if classify else None
     )
 
     return CanonicalJobInput(
@@ -159,36 +119,16 @@ def canonical_job_from_normalized(
         company=CompanyProfile(
             name=job.company_name,
             normalized_name=company_key,
-            industry=job.company.industry,
-            website_url=job.company.direct_url,
-            source_url=job.company.url,
-            logo_url=job.company.logo_url,
-            addresses=job.company.addresses,
-            employee_count_label=job.company.employee_count_label,
-            revenue_label=job.company.revenue_label,
-            description=job.company.description,
         ),
         location=location,
         work_mode=work_mode,
-        employment_types=employment_types,
-        primary_employment_type=employment_types[0] if employment_types else None,
-        opportunity_type=classification.opportunity_type,
-        schedule_types=classification.schedule_types,
-        primary_schedule_type=classification.primary_schedule_type,
-        job_category=classification.job_category,
-        job_subcategories=classification.job_subcategories,
-        skill_tags=classification.skill_tags,
-        requirement_tags=classification.requirement_tags,
-        display_tags=classification.display_tags,
-        classification_version=classification.classification_version,
+        job_category=classification.job_category if classification else JobCategory.OTHER,
+        job_subcategories=classification.job_subcategories if classification else [],
+        skill_tags=classification.skill_tags if classification else [],
         date_posted=job.date_posted,
         published_sort_at=date_sort,
-        job_function=job.job_function,
         description=job.description,
         salary=salary,
-        source_skills=job.source_skills,
-        contact_emails=job.contact_emails,
-        vacancy_count=job.vacancy_count,
         dedupe=DedupeKeys(
             company_key=company_key,
             title_key=title_key,
@@ -200,21 +140,12 @@ def canonical_job_from_normalized(
         source=IngestionSource(
             source=job.source,
             source_job_id=job.source_job_id,
-            source_url=job.source_url,
-            canonical_source_url=canonicalize_url(job.source_url),
-            direct_url=job.direct_url,
-            canonical_direct_url=canonical_direct_url,
+            source_url=canonicalize_url(job.source_url),
+            direct_url=canonical_direct_url,
             source_fingerprint=job.source_fingerprint,
-            details_fetched_at=job.details_fetched_at,
-            payload=job.raw,
         ),
         first_seen_at=seen_at,
     )
-
-
-# Compatibility alias for existing external callers. New adapters should use the
-# source-neutral name above.
-canonical_job_from_jobspy = canonical_job_from_normalized
 
 
 def structured_salary_range(
@@ -247,13 +178,8 @@ def structured_salary_range(
     if validated is None:
         return None
     return SalaryRange(
-        interval=validated.interval,
-        minimum=validated.minimum,
-        maximum=validated.maximum,
-        currency=validated.currency,
-        source=validated.source,
-        annualized_minimum=annualize_salary(validated.minimum, validated.interval),
-        annualized_maximum=annualize_salary(validated.maximum, validated.interval),
+        minimum=hourly_salary(validated.minimum, validated.interval),
+        maximum=hourly_salary(validated.maximum, validated.interval),
     )
 
 
@@ -278,17 +204,11 @@ def derive_work_mode(job: NormalizedJob) -> WorkMode:
     """The source's own work mode, then a Remote location, then the description."""
     if job.work_mode is not None:
         return job.work_mode
-    source_value = normalize_text(job.work_from_home_type)
-    if "hybrid" in source_value:
-        return WorkMode.HYBRID
-    if "remote" in source_value or job.is_remote is True:
-        return WorkMode.REMOTE
     if job.location.normalized == WorkMode.REMOTE.value:
         return WorkMode.REMOTE
     inferred = infer_work_mode_from_text(job.description)
     if inferred:
         return inferred
-    # False only means the source did not classify it as remote; it does not prove onsite.
     return WorkMode.UNKNOWN
 
 

@@ -228,9 +228,8 @@ const rel = (key) => key ? key.replace(/^ops\//, "") : null;  // keys are bucket
 const slug = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 const sum = (...xs) => xs.reduce((a, b) => a + (Number(b) || 0), 0);
 const DB_WARN_BYTES = 400 * 1048576;  // Supabase free tier: 500 MB per project
-const LABELS = { co_op: "co-op", new_grad: "new grad", job_category: "Title category", opportunity_type: "Opportunity type",
-  country: "Country", work_mode: "Work mode", recruiting_term: "Recruiting term", subcategory_top: "Top subcategories",
-  new_by_opportunity_type: "New this run by type" };
+const LABELS = { job_category: "Title category", country: "Country", work_mode: "Work mode",
+  recruiting_term: "Recruiting term", subcategory_top: "Top subcategories" };
 const label = (k) => LABELS[k] ?? String(k).replaceAll("_", " ");
 const SOURCE_ORDER = ["discover", "indeed", "linkedin", "linkedin-details", "boards", "workday", "merge", "simplify-gap-fill"];
 const SOURCE_NAMES = { discover: "Discover (SimplifyJobs + Stapply)", indeed: "Indeed", linkedin: "LinkedIn", "linkedin-details": "LinkedIn JD retry",
@@ -376,7 +375,6 @@ function renderOverview(r, row, prev) {
   const size = db.database_bytes ?? row.db_bytes;
   const tiles = [
     ["Live jobs in table", db.jobs_live ?? row.db_live, delta(db.jobs_live ?? row.db_live, prevDb.db_live)],
-    ["All rows in jobs table", db.jobs_total, `<div class="delta">${num(db.jobs_closed)} closed</div>`],
     ["New this run", db.jobs_new_this_run ?? row.db_new ?? row.created, delta(db.jobs_new_this_run ?? row.db_new, prevDb.db_new)],
     ["Updated this run", db.jobs_updated_this_run, ""],
     ["Archived this run", db.jobs_archived_this_run ?? row.db_archived, `<div class="delta">${num(db.jobs_archived_total)} in archive · ${num(db.jobs_archive_next_7_days)} due in 7 d</div>`],
@@ -500,14 +498,14 @@ function renderSources(r) {
 
 function renderData(r) {
   const db = r.database || {};
-  const order = ["opportunity_type", "new_by_opportunity_type", "job_category", "subcategory_top", "country", "recruiting_term", "work_mode"];
+  const order = ["job_category", "subcategory_top", "country", "recruiting_term", "work_mode"];
   $("breakdowns").innerHTML = order.map((k) => bars(k, (db.breakdowns || {})[k])).join("") ||
     `<div class="panel muted">${r.database_error ? `Database statistics failed: ${esc(r.database_error)}` : "No database statistics in this report."}</div>`;
   const quality = db.quality || {}, live = db.jobs_live || 0;
   table($("quality"), [["Check (live jobs)"], ["Jobs", 1], ["Share", 1]], [
     ["From two or more sources", db.jobs_multi_source], ["With salary", quality.with_salary],
     ["Description missing or short", quality.no_description], ["No posted date", quality.no_posted_date],
-    ["No country", quality.no_country], ["Category 'other'", quality.category_other], ["Opportunity type unknown", quality.type_unknown],
+    ["No country", quality.no_country], ["Category 'other'", quality.category_other],
   ].map(([k, v]) => [esc(k), num(v), live && v != null ? pct(v / live) : "–"]));
   table($("tables"), [["Table"], ["Size", 1]], Object.entries(db.table_bytes || {}).map(([n, b]) => [esc(n), mib(b)]));
 }

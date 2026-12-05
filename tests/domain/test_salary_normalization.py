@@ -153,3 +153,33 @@ def test_sentence_punctuation_does_not_hide_an_amount():
     result = extract_salary_from_description("The hourly rate is $55.", country_code="US")
     assert result.minimum == Decimal("55")
     assert result.interval == "hourly"
+
+
+def test_structured_salary_rejects_implausible_and_description_sources():
+    from ingestion_domain.jobs import structured_salary_range
+    from ingestion_domain.normalized_job import Salary
+
+    assert (
+        structured_salary_range(
+            Salary(interval="yearly", minimum=24, maximum=29, currency="USD", source="direct_data"),
+            country_code="US",
+        )
+        is None
+    )
+    assert (
+        structured_salary_range(
+            Salary(interval="hourly", minimum=24, maximum=29, currency="USD", source="description"),
+            country_code="US",
+        )
+        is None
+    )
+
+
+def test_hourly_salary_normalizes_all_intervals() -> None:
+    from ingestion_domain.normalization import hourly_salary
+
+    assert hourly_salary(Decimal("35"), "hourly") == Decimal("35.00")
+    assert hourly_salary(Decimal("2000"), "weekly") == Decimal("50.00")
+    assert hourly_salary(Decimal("5200"), "monthly") == Decimal("30.00")
+    assert hourly_salary(Decimal("104000"), "yearly") == Decimal("50.00")
+    assert hourly_salary(Decimal("100"), "unknown") is None

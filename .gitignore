@@ -11,8 +11,5 @@ __pycache__/
 .runtime/
 logs/
 data/raw/*
-
-HANDOFF.md
-
-# Local fallback ATS board registry of the GitHub Actions collector (discovered at runtime)
+/dev_docs
 cloud/config/job_boards.json

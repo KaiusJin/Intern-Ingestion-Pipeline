@@ -37,6 +37,7 @@ class HttpGet(Protocol):
 class Scope:
     deadline: float | None = None  # clock() value; long boards stop early
     clock: Callable[[], float] = time.monotonic
+    seen_greenhouse_ids: frozenset[str] = frozenset()
 
     def expired(self) -> bool:
         return self.deadline is not None and self.clock() > self.deadline
@@ -96,7 +97,6 @@ def _job(
         direct_url=url,
         title=title.strip(),
         company_name=company or board.company or board.token,
-        ats_board=board.token,
         location=location,
         date_posted=_date(posted),
         work_mode=mode,
@@ -134,6 +134,9 @@ def fetch_greenhouse(board: Board, get: HttpGet, scope: Scope) -> BoardResult:
     listed = payload.get("jobs") or []
     jobs = []
     for item in listed:
+        job_id = str(item["id"])
+        if job_id in scope.seen_greenhouse_ids:
+            continue
         kind = title_kind(item.get("title") or "")
         if kind is None:
             continue
@@ -143,10 +146,10 @@ def fetch_greenhouse(board: Board, get: HttpGet, scope: Scope) -> BoardResult:
         # Greenhouse has no work-mode field; a "Remote" location parses as Remote.
         if scoped_location(places, remote=False) is None:
             continue
-        detail = get(f"{GREENHOUSE_API.format(token=board.token)}/{item['id']}") or {}
+        detail = get(f"{GREENHOUSE_API.format(token=board.token)}/{job_id}") or {}
         job = _job(
             board,
-            job_id=str(item["id"]),
+            job_id=job_id,
             url=item.get("absolute_url") or "",
             title=item.get("title") or "",
             company=item.get("company_name") or detail.get("company_name"),

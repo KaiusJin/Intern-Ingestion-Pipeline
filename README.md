@@ -14,8 +14,7 @@ US/Canada CS internship collectors that feed the WeCanFindIntern job feed:
   change both when the feed or the Supabase schema changes.
 
 More: [docs/job-ingestion.md](docs/job-ingestion.md),
-[docs/JOBSPY_INTEGRATION.md](docs/JOBSPY_INTEGRATION.md),
-open issues in [docs/FINDING.md](docs/FINDING.md).
+[docs/JOBSPY_INTEGRATION.md](docs/JOBSPY_INTEGRATION.md).
 
 ## GitHub Actions
 

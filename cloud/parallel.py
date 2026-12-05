@@ -47,7 +47,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -140,8 +140,7 @@ def plan(out: Path, config_path: Path = DEFAULT_PLAN_PATH) -> dict[str, Any]:
     full_every = int(
         os.getenv("WCFI_COLLECTION_FULL_SWEEP_EVERY", defaults.get("full_sweep_every", 30))
     )
-    seen_window = int(defaults.get("linkedin_seen_window_seconds", 86_400))
-    completed, seen = 0, []
+    completed, seen_linkedin, seen_greenhouse = 0, [], []
     url = os.getenv("DATABASE_URL")
     if url:
         import psycopg
@@ -155,17 +154,31 @@ def plan(out: Path, config_path: Path = DEFAULT_PLAN_PATH) -> dict[str, Any]:
                 """,
                 (config_path.name,),
             ).fetchone()[0]
-            # LinkedIn IDs already collected in the window: shards discard them
-            # outright (ID only; a changed card is not re-collected inside the window).
-            since = datetime.now(UTC) - timedelta(seconds=seen_window)
-            seen = [
+            # Already-ingested LinkedIn fingerprints with a JD: shards skip them outright.
+            seen_linkedin = [
                 row[0]
                 for row in db.execute(
                     """
-                    SELECT encode(source_fingerprint, 'hex') FROM job_sources
-                    WHERE source = 'linkedin' AND last_seen_at >= %s
-                    """,
-                    (since,),
+                    SELECT encode(js.source_fingerprint, 'hex')
+                    FROM job_sources js
+                    JOIN jobs j ON j.id = js.job_id
+                    WHERE js.source = 'linkedin'
+                      AND j.description IS NOT NULL AND btrim(j.description) <> ''
+                    """
+                ).fetchall()
+            ]
+            # Already-ingested Greenhouse job IDs with a JD: skip per-job detail requests.
+            seen_greenhouse = [
+                row[0]
+                for row in db.execute(
+                    """
+                    SELECT js.source_job_id
+                    FROM job_sources js
+                    JOIN jobs j ON j.id = js.job_id
+                    WHERE js.source = 'greenhouse'
+                      AND js.source_job_id IS NOT NULL
+                      AND j.description IS NOT NULL AND btrim(j.description) <> ''
+                    """
                 ).fetchall()
             ]
     hours_old = collection_hours_window(
@@ -178,14 +191,16 @@ def plan(out: Path, config_path: Path = DEFAULT_PLAN_PATH) -> dict[str, Any]:
         "hours_old": hours_old,
         "plan_count": len(definitions),
         "linkedin": linkedin_shards(definitions),
-        "seen_linkedin": seen,
+        "seen_linkedin": seen_linkedin,
+        "seen_greenhouse": seen_greenhouse,
     }
     write_json(out / "plan.json", data)
     set_output("linkedin", data["linkedin"])
     log(
         f"Plan: sweep #{data['sweep_number']} ({data['sweep_mode']}), "
         f"{len(data['linkedin'])} LinkedIn shards, "
-        f"{len(seen)} LinkedIn IDs seen in the last {seen_window // 3600} h"
+        f"{len(seen_linkedin)} known LinkedIn IDs, "
+        f"{len(seen_greenhouse)} known Greenhouse IDs"
     )
     return data
 
@@ -287,8 +302,6 @@ def collect(
             jobs, detail_stats = asyncio.run(
                 hydrate_linkedin_descriptions(
                     kept,
-                    None,
-                    ttl_seconds=0,
                     concurrency=int(defaults.get("linkedin_detail_concurrency", 4)),
                     deadline=detail_deadline,
                 )
@@ -308,8 +321,6 @@ def collect(
         jobs, detail_stats = asyncio.run(
             hydrate_linkedin_descriptions(
                 list(pending.values()),
-                None,
-                ttl_seconds=0,
                 concurrency=int(defaults.get("linkedin_detail_concurrency", 4)),
                 deadline=started + budget,
             )
@@ -325,7 +336,8 @@ def collect(
         if discover_dir is None:
             raise ValueError("board shards need --discover")
         settings = job_board_settings(defaults)
-        scope = Scope()
+        seen_greenhouse = frozenset(plan_data.get("seen_greenhouse") or [])
+        scope = Scope(seen_greenhouse_ids=seen_greenhouse)
         boards = load_boards(discover_dir / "boards.json")
         selected_boards = [board for board in boards if board.provider != "workday"]
         budget = float(settings.get("boards_budget_seconds", 900))

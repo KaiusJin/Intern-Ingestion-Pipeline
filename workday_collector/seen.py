@@ -97,10 +97,6 @@ class SeenStore:
             }
             self.added += 1
 
-    def board_size(self, board_token: str) -> int:
-        with self._lock:
-            return len(self.boards.get(board_token.casefold(), {}))
-
     # ----------------------------------------------------------------- simplify listings
 
     def simplify_known(self, listing_id: str) -> bool:

@@ -77,17 +77,6 @@ def maintain(db) -> int:
     with db.transaction():
         db.execute(ARCHIVE_TABLE_SQL)
         archived = db.execute(ARCHIVE_SQL).rowcount or 0
-        # Keep a current LinkedIn detail payload for the existing read-through cache.
-        db.execute("""
-            DELETE FROM raw_job_snapshots r
-            WHERE r.scraped_at < now()-interval '1 day'
-              AND NOT EXISTS (
-                SELECT FROM job_sources s WHERE s.id=r.job_source_id AND s.source='linkedin'
-                  AND r.id=(SELECT id FROM raw_job_snapshots WHERE job_source_id=s.id
-                            ORDER BY scraped_at DESC,id DESC LIMIT 1)
-              )
-        """)
-        db.execute("DELETE FROM dedupe_decisions WHERE created_at < now()-interval '7 days'")
         # Successful sweep count is the existing collector's durable full-scan clock.
         # Keep those lightweight counters, and clear obsolete diagnostic text.
         db.execute("""

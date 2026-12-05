@@ -155,11 +155,7 @@ def rows_to_jobs(rows: Iterable[dict[str, Any]]) -> StapplyCollection:
             date_posted=_date(row.get("posted_at")),
             work_mode=mode,
             description=description or None,
-            raw={
-                "via": "stapply",
-                "ats_type": ats,
-                "stapply_uuid": row.get("uuid"),
-            },
+            raw={"via": "stapply"},
         )
         jobs[job.source_fingerprint] = job
         result.stats[f"kept_{ats}"] += 1

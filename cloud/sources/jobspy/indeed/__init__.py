@@ -7,7 +7,6 @@ from typing import Tuple
 from cloud.sources.jobspy.indeed.constant import job_search_query, api_headers
 from cloud.sources.jobspy.indeed.util import (
     get_compensation,
-    get_job_type,
     is_remote_job,
     work_mode,
 )
@@ -212,7 +211,6 @@ class Indeed(Scraper):
         if self.scraper_input.description_format == DescriptionFormat.MARKDOWN:
             description = markdown_converter(description)
 
-        job_type = get_job_type(job["attributes"])
         timestamp_seconds = job["datePublished"] / 1000
         date_posted = datetime.fromtimestamp(timestamp_seconds).strftime("%Y-%m-%d")
         return JobPost(
@@ -230,7 +228,6 @@ class Indeed(Scraper):
                     country=job.get("location", {}).get("countryCode"),
                 )
             ),
-            job_type=job_type,
             work_mode=work_mode(job),
             compensation=get_compensation(job["compensation"]),
             date_posted=date_posted,

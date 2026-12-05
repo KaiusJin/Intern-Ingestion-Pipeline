@@ -12,17 +12,6 @@ import unicodedata
 from datetime import UTC, datetime
 from decimal import Decimal
 
-EMPLOYMENT_TYPE_MAP = {
-    "fulltime": "full_time",
-    "full time": "full_time",
-    "parttime": "part_time",
-    "part time": "part_time",
-    "internship": "internship",
-    "intern": "internship",
-    "contract": "contract",
-    "temporary": "temporary",
-}
-
 COMPANY_SUFFIXES = re.compile(
     r"\b(?:incorporated|inc|limited|ltd|corporation|corp|company|co|llc|plc)\.?$"
 )
@@ -85,19 +74,6 @@ def normalize_title(value: str) -> str:
     return " ".join(expanded)
 
 
-def normalize_employment_types(values: list[str]) -> list[str]:
-    normalized: list[str] = []
-    for value in values:
-        normalized_value = normalize_text(value)
-        mapped = EMPLOYMENT_TYPE_MAP.get(
-            normalized_value,
-            normalized_value.replace(" ", "_"),
-        )
-        if mapped and mapped not in normalized:
-            normalized.append(mapped)
-    return normalized
-
-
 def hash_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -111,6 +87,12 @@ def annualize_salary(value: Decimal | None, interval: str | None) -> Decimal | N
         return None
     factor = SALARY_ANNUALIZATION_FACTORS.get(normalize_text(interval))
     return (value * factor).quantize(Decimal("0.01")) if factor else None
+
+
+def hourly_salary(value: Decimal | None, interval: str | None) -> Decimal | None:
+    """Convert any validated salary amount to an hourly rate (2080 hours/year)."""
+    annual = annualize_salary(value, interval)
+    return (annual / Decimal("2080")).quantize(Decimal("0.01")) if annual is not None else None
 
 
 def default_salary_currency(country_code: str | None) -> str:

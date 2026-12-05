@@ -36,7 +36,7 @@ def test_does_not_force_ambiguous_or_missing_term() -> None:
 
 
 def test_month_ranges_normalize_to_four_month_work_terms():
-    from ingestion_domain.recruiting_term import extract_recruiting_terms_regex
+    from ingestion_domain.recruiting_term import normalize_recruiting_term
 
     cases = {
         "May to August 2027": [("summer", 2027)],
@@ -47,7 +47,7 @@ def test_month_ranges_normalize_to_four_month_work_terms():
         "September 2027–April 2028": [("fall", 2027), ("winter", 2028)],
     }
     for text, expected in cases.items():
-        result = extract_recruiting_terms_regex(text, None)
+        result = normalize_recruiting_term(text, None).covered_terms
         assert [(x.season, x.year) for x in result] == expected
         assert all(x.evidence in text for x in result)
     assert term("January–August 2027") == ("winter", 2027)
@@ -78,16 +78,19 @@ def test_primary_and_covered_terms_and_duration_are_separate():
     from ingestion_domain.recruiting_term import normalize_recruiting_term
 
     result = normalize_recruiting_term("Engineering Intern", "Program Dates: January–August 2027")
-    assert result.primary_term.display_name == "Winter 2027"
-    assert [x.display_name for x in result.covered_terms] == ["Winter 2027", "Summer 2027"]
-    assert not result.coverage_inferred
+    assert (result.primary_term.season, result.primary_term.year) == ("winter", 2027)
+    assert [(x.season, x.year) for x in result.covered_terms] == [
+        ("winter", 2027),
+        ("summer", 2027),
+    ]
     result = normalize_recruiting_term("Intern", "Starting January 2027 for 8 months")
-    assert result.primary_term.display_name == "Winter 2027"
-    assert [x.display_name for x in result.covered_terms] == ["Winter 2027", "Summer 2027"]
-    assert result.coverage_inferred
-    assert (
-        normalize_recruiting_term("June 2027, 12 weeks").primary_term.display_name == "Summer 2027"
-    )
+    assert (result.primary_term.season, result.primary_term.year) == ("winter", 2027)
+    assert [(x.season, x.year) for x in result.covered_terms] == [
+        ("winter", 2027),
+        ("summer", 2027),
+    ]
+    single = normalize_recruiting_term("June 2027, 12 weeks").primary_term
+    assert (single.season, single.year) == ("summer", 2027)
 
 
 def test_abbreviated_full_dates_and_priority_over_title():
@@ -96,8 +99,8 @@ def test_abbreviated_full_dates_and_priority_over_title():
     result = normalize_recruiting_term(
         "Summer 2027 Intern", "Internship period: Jan 4 – Apr 23, 2027"
     )
-    assert result.primary_term.display_name == "Winter 2027"
-    assert [x.display_name for x in result.covered_terms] == ["Winter 2027"]
+    assert (result.primary_term.season, result.primary_term.year) == ("winter", 2027)
+    assert [(x.season, x.year) for x in result.covered_terms] == [("winter", 2027)]
 
 
 def test_work_date_is_not_confused_with_other_fields():
@@ -107,7 +110,7 @@ def test_work_date_is_not_confused_with_other_fields():
         "Engineering Intern",
         "Apply by September 2026. Start Date: May 2027. Graduate by December 2028.",
     )
-    assert result.primary_term.display_name == "Summer 2027"
+    assert (result.primary_term.season, result.primary_term.year) == ("summer", 2027)
     for text in [
         "Apply by May 2027",
         "Posted on May 2027",

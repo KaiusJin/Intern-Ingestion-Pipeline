@@ -1,6 +1,6 @@
 """Database statistics for the operator report (read-only, a few cheap aggregates).
 
-``jobs.status`` 1-2 are live postings, 3-4 closed ones awaiting deletion.
+Every row in ``jobs`` is live; expired postings are moved to ``jobs_archive``.
 """
 
 from __future__ import annotations
@@ -8,8 +8,6 @@ from __future__ import annotations
 from typing import Any
 
 from cloud.storage.maintenance import ARCHIVE_AFTER
-
-LIVE = "j.status IN (1, 2)"
 
 BREAKDOWNS = {
     # name: SQL expression over live jobs ``j``
@@ -30,29 +28,27 @@ def _one(db: Any, sql: str, params: tuple = ()) -> Any:
 
 def collect_db_stats(db: Any, since: Any) -> dict[str, Any]:
     """Totals, this round's writes (rows touched since ``since``) and live breakdowns."""
-    total, live, closed, multi_source = _one(
+    total, multi_source = _one(
         db,
-        f"""
-        SELECT count(*), count(*) FILTER (WHERE {LIVE}), count(*) FILTER (WHERE NOT {LIVE}),
-               count(*) FILTER (WHERE {LIVE} AND j.source_count > 1)
+        """
+        SELECT count(*), count(*) FILTER (WHERE j.source_count > 1)
         FROM jobs j
         """,
     )
-    new_jobs, updated_jobs, closed_now = _one(
+    new_jobs, updated_jobs = _one(
         db,
         """
         SELECT count(*) FILTER (WHERE j.created_at >= %s),
-               count(*) FILTER (WHERE j.updated_at >= %s AND j.created_at < %s),
-               count(*) FILTER (WHERE j.closed_at >= %s)
+               count(*) FILTER (WHERE j.updated_at >= %s AND j.created_at < %s)
         FROM jobs j
         """,
-        (since, since, since, since),
+        (since, since, since),
     )
     sources: dict[str, dict[str, int]] = {}
     for source, live_jobs, seen, new in db.execute(
-        f"""
+        """
         SELECT s.source,
-               count(DISTINCT s.job_id) FILTER (WHERE {LIVE}),
+               count(DISTINCT s.job_id),
                count(*) FILTER (WHERE s.last_seen_at >= %s),
                count(*) FILTER (WHERE s.first_seen_at >= %s)
         FROM job_sources s JOIN jobs j ON j.id = s.job_id
@@ -66,27 +62,25 @@ def collect_db_stats(db: Any, since: Any) -> dict[str, Any]:
             "new_this_run": int(new),
         }
     breakdowns = {
-        name: _pairs(
-            db, f"SELECT {expr}, count(*) FROM jobs j WHERE {LIVE} GROUP BY 1 ORDER BY 2 DESC"
-        )
+        name: _pairs(db, f"SELECT {expr}, count(*) FROM jobs j GROUP BY 1 ORDER BY 2 DESC")
         for name, expr in BREAKDOWNS.items()
     }
     breakdowns["subcategory_top"] = _pairs(
         db,
-        f"""
+        """
         SELECT sub, count(*) FROM jobs j, unnest(j.job_subcategories) AS sub
-        WHERE {LIVE} GROUP BY 1 ORDER BY 2 DESC LIMIT 20
+        GROUP BY 1 ORDER BY 2 DESC LIMIT 20
         """,
     )
     quality = _one(
         db,
-        f"""
+        """
         SELECT count(*) FILTER (WHERE j.description IS NULL OR length(j.description) < 200),
                count(*) FILTER (WHERE j.date_posted IS NULL),
                count(*) FILTER (WHERE j.salary_min IS NOT NULL OR j.salary_max IS NOT NULL),
                count(*) FILTER (WHERE j.country_code IS NULL),
                count(*) FILTER (WHERE j.job_category = 'other')
-        FROM jobs j WHERE {LIVE}
+        FROM jobs j
         """,
     )
     sizes = _pairs(
@@ -126,12 +120,10 @@ def collect_db_stats(db: Any, since: Any) -> dict[str, Any]:
         "database_bytes": database_bytes,
         "table_bytes": sizes,
         "jobs_total": int(total),
-        "jobs_live": int(live),
-        "jobs_closed": int(closed),
+        "jobs_live": int(total),
         "jobs_multi_source": int(multi_source),
         "jobs_new_this_run": int(new_jobs),
         "jobs_updated_this_run": int(updated_jobs),
-        "jobs_closed_this_run": int(closed_now),
         "jobs_archived_total": int(archived_total),
         "jobs_archived_this_run": int(archived_now),
         "jobs_archive_next_7_days": archive_next_week,

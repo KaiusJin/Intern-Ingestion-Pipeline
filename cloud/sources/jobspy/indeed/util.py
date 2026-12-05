@@ -1,25 +1,9 @@
 from cloud.location import is_remote
-from cloud.sources.jobspy.shared.model import CompensationInterval, JobType, Compensation
-from cloud.sources.jobspy.shared.util import get_enum_from_job_type
+from cloud.sources.jobspy.shared.model import Compensation, CompensationInterval
 
 # Indeed's attribute labels for a job's work mode.
 REMOTE_ATTRIBUTES = frozenset({"remote", "fully remote", "temporarily remote", "work from home"})
 ONSITE_ATTRIBUTES = frozenset({"in-person", "in person", "on-site", "onsite"})
-
-
-def get_job_type(attributes: list) -> list[JobType]:
-    """
-    Parses the attributes to get list of job types
-    :param attributes:
-    :return: list of JobType
-    """
-    job_types: list[JobType] = []
-    for attribute in attributes:
-        job_type_str = attribute["label"].replace("-", "").replace(" ", "").lower()
-        job_type = get_enum_from_job_type(job_type_str)
-        if job_type:
-            job_types.append(job_type)
-    return job_types
 
 
 def get_compensation(compensation: dict) -> Compensation | None:

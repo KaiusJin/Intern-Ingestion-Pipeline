@@ -166,12 +166,3 @@ def save_boards(path: Path, boards: Iterable[Board], *, note: str) -> None:
         json.dumps({"note": note, "boards": rows}, indent=1, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-
-
-def boards_from_listings(listings: Iterable[dict]) -> list[Board]:
-    """Extract boards from listing rows shaped like ``{"url": ..., "company_name": ...}``."""
-    return merge_boards(
-        board
-        for row in listings
-        if (board := board_from_url(row.get("url"), row.get("company_name"))) is not None
-    )

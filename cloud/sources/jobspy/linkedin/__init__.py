@@ -12,11 +12,7 @@ from bs4.element import Tag
 from cloud.sources.jobspy.shared.exception import LinkedInException, LinkedInRateLimitException
 from cloud.sources.jobspy.linkedin.constant import headers
 from cloud.sources.jobspy.linkedin.request import request_gate
-from cloud.sources.jobspy.linkedin.util import (
-    job_type_code,
-    parse_job_type,
-    parse_job_level,
-)
+from cloud.sources.jobspy.linkedin.util import job_type_code
 from cloud.sources.jobspy.shared.model import (
     JobPost,
     Location,
@@ -218,8 +214,6 @@ class LinkedIn(Scraper):
             date_posted=date_posted,
             job_url=f"{self.base_url}/jobs/view/{job_id}",
             compensation=compensation,
-            job_type=job_details.get("job_type"),
-            job_level=job_details.get("job_level", "").lower(),
             description=job_details.get("description"),
             job_url_direct=job_details.get("job_url_direct"),
         )
@@ -271,8 +265,6 @@ class LinkedIn(Scraper):
                 description = plain_converter(description)
         return {
             "description": description,
-            "job_level": parse_job_level(soup),
-            "job_type": parse_job_type(soup),
             "job_url_direct": self._parse_job_url_direct(soup),
         }
 

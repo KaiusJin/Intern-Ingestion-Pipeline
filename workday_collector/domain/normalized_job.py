@@ -30,7 +30,6 @@ class NormalizedJob(BaseModel):
     direct_url: str | None = None
     title: str
     company_name: str | None = None
-    ats_board: str | None = None
     location: Location = Field(default_factory=Location)
     date_posted: date | None = None
     # The work mode as the source states it; None leaves it to downstream inference.

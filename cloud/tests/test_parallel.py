@@ -420,7 +420,7 @@ def test_linkedin_shard_discards_ids_seen_in_the_window(tmp_path: Path, monkeypa
 
     fetched = []
 
-    async def fake_hydrate(jobs, cache, **kwargs):
+    async def fake_hydrate(jobs, **kwargs):
         fetched.extend(j.source_fingerprint for j in jobs)
         return [j.model_copy(update={"description": "JD"}) for j in jobs], {
             "linkedin_detail_fetched": len(jobs)
@@ -452,7 +452,7 @@ def test_linkedin_details_retries_only_jobs_without_a_description(tmp_path: Path
     )
     _shard(tmp_path / "inputs", "linkedin-b", "linkedin", [job("a", "linkedin")])
 
-    async def fake_hydrate(jobs, cache, **kwargs):
+    async def fake_hydrate(jobs, **kwargs):
         assert [j.source_fingerprint for j in jobs] == ["a"]  # deduped, JD-less LinkedIn only
         assert kwargs["deadline"] is not None
         return [j.model_copy(update={"description": "retried JD"}) for j in jobs], {

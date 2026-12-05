@@ -114,15 +114,10 @@ def scrape_jobs(
 
     for site, job_response in site_to_jobs_dict.items():
         for job in job_response.jobs:
-            job_data = job.dict()
+            job_data = job.model_dump()
             job_url = job_data["job_url"]
             job_data["site"] = site
             job_data["company"] = job_data["company_name"]
-            job_data["job_type"] = (
-                ", ".join(job_type.value[0] for job_type in job_data["job_type"])
-                if job_data["job_type"]
-                else None
-            )
             if job_data["location"]:
                 location = Location(**job_data["location"])
                 job_data["location"] = location.text or location.display_location()

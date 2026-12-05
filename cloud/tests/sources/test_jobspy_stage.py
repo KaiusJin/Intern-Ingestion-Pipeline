@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
 from threading import Event, Lock
 from types import SimpleNamespace
 
@@ -13,7 +12,6 @@ from cloud.sources.jobspy.shared.exception import (
     LinkedInException,
     LinkedInRateLimitException,
 )
-from cloud.storage.collection_cache import LinkedInDetailCacheEntry
 
 
 def _definition(name: str, source: str) -> dict:
@@ -202,9 +200,7 @@ def test_detail_rate_limit_waits_and_retries(monkeypatch) -> None:
 
     monkeypatch.setattr(stage, "fetch_linkedin_details", fetch)
     monkeypatch.setattr(stage, "linkedin_wait_seconds", lambda error: 0)
-    hydrated, stats = asyncio.run(
-        stage.hydrate_linkedin_descriptions(jobs, None, ttl_seconds=86400, concurrency=1)
-    )
+    hydrated, stats = asyncio.run(stage.hydrate_linkedin_descriptions(jobs, concurrency=1))
 
     assert attempts == {"li-0": 3, "li-1": 1, "li-2": 1}
     assert [job.description for job in hydrated] == ["JD for li-0", "JD for li-1", "JD for li-2"]
@@ -213,19 +209,8 @@ def test_detail_rate_limit_waits_and_retries(monkeypatch) -> None:
     assert stats["linkedin_detail_failed"] == 0
 
 
-def test_detail_deadline_marks_unfinished_and_keeps_stale_cache(monkeypatch) -> None:
+def test_detail_deadline_marks_unfinished_without_wasting_requests(monkeypatch) -> None:
     jobs = _linkedin_jobs(3)
-
-    class Cache:
-        async def linkedin_details(self, _fingerprints):
-            return {
-                job.source_fingerprint: LinkedInDetailCacheEntry(
-                    payload={"description": "Cached description"},
-                    details_fetched_at=datetime(2020, 1, 1, tzinfo=UTC),
-                )
-                for job in jobs
-            }
-
     calls = []
 
     def fetch(job_id):
@@ -234,15 +219,12 @@ def test_detail_deadline_marks_unfinished_and_keeps_stale_cache(monkeypatch) -> 
 
     monkeypatch.setattr(stage, "fetch_linkedin_details", fetch)
     hydrated, stats = asyncio.run(
-        stage.hydrate_linkedin_descriptions(
-            jobs, Cache(), ttl_seconds=86400, concurrency=1, deadline=0.0
-        )
+        stage.hydrate_linkedin_descriptions(jobs, concurrency=1, deadline=0.0)
     )
 
     assert calls == []  # already past the deadline: no request is wasted
-    assert all(job.description == "Cached description" for job in hydrated)
+    assert all(job.description is None for job in hydrated)
     assert stats["linkedin_detail_unfinished"] == 3
-    assert stats["linkedin_detail_stale_fallbacks"] == 3
 
 
 def test_collection_can_defer_linkedin_descriptions(monkeypatch) -> None:
@@ -266,105 +248,6 @@ def test_collection_can_defer_linkedin_descriptions(monkeypatch) -> None:
     )
 
     assert seen == [(False, 48)]
-
-
-def test_linkedin_hydration_uses_cache_and_fetches_only_misses(monkeypatch) -> None:
-    cached_job = normalize_record(
-        {
-            "site": "linkedin",
-            "id": "li-cached",
-            "job_url": "https://linkedin.test/jobs/view/cached",
-            "title": "Cached job",
-        }
-    )
-    new_job = normalize_record(
-        {
-            "site": "linkedin",
-            "id": "li-new",
-            "job_url": "https://linkedin.test/jobs/view/new",
-            "title": "New job",
-        }
-    )
-    fetched_at = datetime.now(UTC)
-
-    class FakeCache:
-        async def linkedin_details(self, fingerprints):
-            assert set(fingerprints) == {
-                cached_job.source_fingerprint,
-                new_job.source_fingerprint,
-            }
-            return {
-                cached_job.source_fingerprint: LinkedInDetailCacheEntry(
-                    details_fetched_at=fetched_at,
-                    payload={"description": "Cached description"},
-                )
-            }
-
-    fetched_ids = []
-
-    def fetch(source_job_id):
-        fetched_ids.append(source_job_id)
-        return {"description": "Fresh description"}
-
-    monkeypatch.setattr(stage, "fetch_linkedin_details", fetch)
-    hydrated, stats = asyncio.run(
-        stage.hydrate_linkedin_descriptions(
-            [cached_job, new_job],
-            FakeCache(),
-            ttl_seconds=86_400,
-            concurrency=2,
-        )
-    )
-
-    assert fetched_ids == ["li-new"]
-    assert [job.description for job in hydrated] == [
-        "Cached description",
-        "Fresh description",
-    ]
-    assert stats == {
-        "linkedin_detail_cache_hits": 1,
-        "linkedin_detail_fetched": 1,
-        "linkedin_detail_failed": 0,
-        "linkedin_detail_stale_fallbacks": 0,
-        "linkedin_detail_unfinished": 0,
-        "linkedin_detail_rate_limit_waits": 0,
-    }
-
-
-def test_linkedin_hydration_keeps_stale_detail_when_refresh_fails(monkeypatch) -> None:
-    job = normalize_record(
-        {
-            "site": "linkedin",
-            "id": "li-stale",
-            "job_url": "https://linkedin.test/jobs/view/stale",
-            "title": "Current title",
-        }
-    )
-    stale_at = datetime(2025, 1, 1, tzinfo=UTC)
-
-    class FakeCache:
-        async def linkedin_details(self, _fingerprints):
-            return {
-                job.source_fingerprint: LinkedInDetailCacheEntry(
-                    details_fetched_at=stale_at,
-                    payload={"title": "Current title", "description": "Last known JD"},
-                )
-            }
-
-    monkeypatch.setattr(stage, "fetch_linkedin_details", lambda _job_id: {})
-    hydrated, stats = asyncio.run(
-        stage.hydrate_linkedin_descriptions(
-            [job],
-            FakeCache(),
-            ttl_seconds=1,
-            concurrency=1,
-        )
-    )
-
-    assert hydrated[0].description == "Last known JD"
-    assert hydrated[0].details_fetched_at == stale_at
-    assert stats["linkedin_detail_failed"] == 1
-    assert stats["linkedin_detail_stale_fallbacks"] == 1
 
 
 def test_short_page_ends_the_query_without_a_second_pass(monkeypatch) -> None:

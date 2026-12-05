@@ -146,17 +146,6 @@ def plain_converter(decription_html:str):
     return text.strip()
 
 
-def get_enum_from_job_type(job_type_str: str) -> JobType | None:
-    """
-    Given a string, returns the corresponding JobType enum member if a match is found.
-    """
-    res = None
-    for job_type in JobType:
-        if job_type_str in job_type.value:
-            res = job_type
-    return res
-
-
 def currency_parser(cur_str):
     # Remove any non-numerical characters
     # except for ',' '.' or '-' (e.g. EUR)
@@ -250,25 +239,6 @@ def extract_salary(
     return None, None, None, None
 
 
-def extract_job_type(description: str):
-    if not description:
-        return []
-
-    keywords = {
-        JobType.FULL_TIME: r"full\s?time",
-        JobType.PART_TIME: r"part\s?time",
-        JobType.INTERNSHIP: r"internship",
-        JobType.CONTRACT: r"contract",
-    }
-
-    listing_types = []
-    for key, pattern in keywords.items():
-        if re.search(pattern, description, re.IGNORECASE):
-            listing_types.append(key)
-
-    return listing_types if listing_types else None
-
-
 def map_str_to_site(site_name: str) -> Site:
     return Site[site_name.upper()]
 
@@ -309,14 +279,11 @@ desired_order = [
     "location_state",
     "location_country",
     "date_posted",
-    "job_type",
     "work_mode",
     "salary_source",
     "interval",
     "min_amount",
     "max_amount",
     "currency",
-    "job_level",
-    "listing_type",
     "description",
 ]

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 from dataclasses import dataclass
 from typing import Literal
@@ -91,16 +90,6 @@ class RecruitingTerm:
     year: int
     source: str
     evidence: str
-    confidence: float
-
-    @property
-    def display_name(self) -> str:
-        return f"{self.season.title()} {self.year}"
-
-
-def recruiting_term_input_hash(title: str, description: str | None) -> str:
-    content = f"{title}\n{description or ''}"
-    return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def extract_recruiting_term_regex(
@@ -112,23 +101,10 @@ def extract_recruiting_term_regex(
     return normalize_recruiting_term(title, description).primary_term
 
 
-def extract_recruiting_terms_regex(
-    title: str,
-    description: str | None,
-) -> list[RecruitingTerm]:
-    """Normalize all declared terms, including four-month work-term ranges.
-
-    January–April is Winter, May–August Summer, September–December Fall.
-    Explicit named seasons (including Spring) are preserved as published.
-    """
-    return list(normalize_recruiting_term(title, description).covered_terms)
-
-
 @dataclass(frozen=True, slots=True)
 class RecruitingTermNormalization:
     primary_term: RecruitingTerm | None
     covered_terms: tuple[RecruitingTerm, ...] = ()
-    coverage_inferred: bool = False
     score: int = 0
 
 
@@ -297,7 +273,7 @@ def normalize_recruiting_term(
             score -= 6 * bool(re.search(r"\bbenefits effective\b", near80, re.I))
             if score < 6:
                 continue
-            covered = tuple(RecruitingTerm(s, y, source, match.group(0), 1.0) for s, y in terms)
+            covered = tuple(RecruitingTerm(s, y, source, match.group(0)) for s, y in terms)
             # A named A/B term does not establish which season starts first.
             primary = None if named and len(covered) > 1 else covered[0]
             priority = (
@@ -308,7 +284,7 @@ def normalize_recruiting_term(
                     priority,
                     -score,
                     match.start(),
-                    RecruitingTermNormalization(primary, covered, inferred, score),
+                    RecruitingTermNormalization(primary, covered, score),
                 )
             )
     if not candidates:

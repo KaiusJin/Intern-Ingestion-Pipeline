@@ -157,7 +157,6 @@ def _build_workday_job(
     posted: date | None,
     description: str | None,
     mode: WorkMode | None,
-    extras: dict[str, Any] | None = None,
 ) -> NormalizedJob | None:
     location = scoped_location(places, remote=mode is WorkMode.REMOTE)
     if location is None:
@@ -170,12 +169,10 @@ def _build_workday_job(
         direct_url=url,
         title=title.strip(),
         company_name=board.company or board.token,
-        ats_board=board.token,
         location=location,
         date_posted=posted,
         work_mode=mode,
         description=description,
-        raw={"workday": extras} if extras else {},
     )
 
 
@@ -268,7 +265,6 @@ def fetch_workday(
         if title_kind(full_title) is None:
             resolved.append((job_key, None))
             continue
-        country = (info.get("country") or {}).get("descriptor")
         places = workday_places(info, listed_location)
         # Workday's remoteType ("Remote", "Hybrid", "On-site") is the work mode.
         remote_type = info.get("remoteType") or posting.get("remoteType")
@@ -281,27 +277,6 @@ def fetch_workday(
             posted=_workday_posted(info),
             description=html_to_markdown(info.get("jobDescription")),
             mode=source_work_mode(remote_type),
-            extras={
-                "job_req_id": info.get("jobReqId"),
-                "job_posting_id": info.get("jobPostingId"),
-                "listing_job_id": job_key,
-                "time_type": info.get("timeType"),
-                "remote_type": remote_type,
-                "locations": [
-                    loc
-                    for loc in (
-                        info.get("location"),
-                        *(info.get("additionalLocations") or []),
-                        listed_location,
-                    )
-                    if loc
-                ],
-                "country": country,
-                "posted_on": info.get("postedOn"),
-                "start_date": info.get("startDate"),
-                "board": board.token,
-                "collected_at": datetime.now(UTC).isoformat(timespec="seconds"),
-            },
         )
         resolved.append((job_key, job))
         if job is not None:

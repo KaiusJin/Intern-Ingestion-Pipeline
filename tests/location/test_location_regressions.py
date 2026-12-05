@@ -5,7 +5,13 @@ Each case comes from the SimplifyJobs listings or from LinkedIn/ATS formats.
 
 import pytest
 
-from workday_collector.location import is_remote_location, parse_location
+from cloud import location as cloud_location
+from workday_collector import location as workday_location
+
+
+@pytest.fixture(params=[cloud_location, workday_location], ids=["cloud", "workday"])
+def loc(request):
+    return request.param
 
 
 @pytest.mark.parametrize(
@@ -64,8 +70,8 @@ from workday_collector.location import is_remote_location, parse_location
         ("London, England", ("London", None, "GB")),
     ],
 )
-def test_location_regressions(text, expected):
-    location = parse_location(text)
+def test_location_regressions(loc, text, expected):
+    location = loc.parse_location(text)
     assert (location.city, location.region_code, location.country_code) == expected
 
 
@@ -79,9 +85,9 @@ def test_location_regressions(text, expected):
         "Remote - Worldwide",
     ],
 )
-def test_remote_has_no_country(text):
-    location = parse_location(text)
-    assert is_remote_location(location)
+def test_remote_has_no_country(loc, text):
+    location = loc.parse_location(text)
+    assert loc.is_remote_location(location)
     assert (location.city, location.region_code, location.country_code) == (
         None,
         None,
@@ -90,21 +96,21 @@ def test_remote_has_no_country(text):
 
 
 @pytest.mark.parametrize("text", ["Multiple Locations", "N/A", "   "])
-def test_placeholders_are_empty(text):
-    assert parse_location(text).normalized == ""
+def test_placeholders_are_empty(loc, text):
+    assert loc.parse_location(text).normalized == ""
 
 
-def test_out_of_scope_places_are_still_recognized():
-    assert parse_location("London, UK").country_code == "GB"
-    assert parse_location("Zürich, Switzerland").country_code == "CH"
-    assert parse_location("Bengaluru, Karnataka, India").country_code == "IN"
-    assert parse_location("South America").country_code is None
+def test_out_of_scope_places_are_still_recognized(loc):
+    assert loc.parse_location("London, UK").country_code == "GB"
+    assert loc.parse_location("Zürich, Switzerland").country_code == "CH"
+    assert loc.parse_location("Bengaluru, Karnataka, India").country_code == "IN"
+    assert loc.parse_location("South America").country_code is None
 
 
-def test_known_country_only_settles_bare_names():
-    assert parse_location("London", known_country="Canada").country_code == "CA"
-    assert parse_location("London").country_code == "GB"
-    assert parse_location("London, UK", known_country="Canada").country_code == "GB"
+def test_known_country_only_settles_bare_names(loc):
+    assert loc.parse_location("London", known_country="Canada").country_code == "CA"
+    assert loc.parse_location("London").country_code == "GB"
+    assert loc.parse_location("London, UK", known_country="Canada").country_code == "GB"
 
 
 @pytest.mark.parametrize(
@@ -115,11 +121,11 @@ def test_known_country_only_settles_bare_names():
         ("Toronto, ON (Hybrid)", ("Toronto", "ON", "CA")),
     ],
 )
-def test_hybrid_is_its_place_not_remote(text, expected):
-    location = parse_location(text)
-    assert not is_remote_location(location)
+def test_hybrid_is_its_place_not_remote(loc, text, expected):
+    location = loc.parse_location(text)
+    assert not loc.is_remote_location(location)
     assert (location.city, location.region_code, location.country_code) == expected
 
 
-def test_hybrid_without_a_place_is_unknown_not_remote():
-    assert parse_location("Hybrid remote").normalized == ""
+def test_hybrid_without_a_place_is_unknown_not_remote(loc):
+    assert loc.parse_location("Hybrid remote").normalized == ""

@@ -54,7 +54,6 @@ def expand_collection_catalog(raw: Any) -> list[dict[str, Any]]:
                             "verbose": defaults.get("verbose", 1),
                             "source_overrides": source_overrides,
                         },
-                        "interval_seconds": defaults.get("interval_seconds", 43_200),
                         "page_size": defaults.get("page_size", 25),
                         "max_results_per_source": defaults.get("max_results_per_source", 40),
                         # Per-source overrides: Indeed has no practical rate limit and

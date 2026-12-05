@@ -7,6 +7,7 @@ from cloud.sources.jobspy.adapter import normalize_record
 from cloud.sources.work_mode import source_work_mode
 from ingestion_domain.jobs import derive_work_mode
 from ingestion_domain.normalized_job import NormalizedJob, WorkMode
+from workday_collector.work_mode import source_work_mode as workday_source_work_mode
 
 
 @pytest.mark.parametrize(
@@ -16,6 +17,9 @@ from ingestion_domain.normalized_job import NormalizedJob, WorkMode
         ("OnSite", WorkMode.ONSITE),
         ("on-site", WorkMode.ONSITE),
         ("Hybrid", WorkMode.HYBRID),
+        ("Remote", WorkMode.REMOTE),
+        ("On-site", WorkMode.ONSITE),
+        ("Flexible", None),
         ("unspecified", None),
         ("onsite_or_remote", None),
         (None, None),
@@ -23,6 +27,10 @@ from ingestion_domain.normalized_job import NormalizedJob, WorkMode
 )
 def test_source_work_mode(value, expected):
     assert source_work_mode(value) is expected
+    wd = workday_source_work_mode(value)
+    assert (wd.value if wd is not None else None) == (
+        expected.value if expected is not None else None
+    )
 
 
 def _job(**values) -> NormalizedJob:

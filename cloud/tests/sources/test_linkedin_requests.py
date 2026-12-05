@@ -109,7 +109,6 @@ def test_real_linkedin_card_reaches_normalized_record(monkeypatch, gate):
         result.jobs[0].location.region_code,
         result.jobs[0].location.country_code,
     ) == ("Toronto", "ON", "CA")
-    assert result.jobs[0].is_remote is False
     assert gate[1].waits == [60.0]
 
 

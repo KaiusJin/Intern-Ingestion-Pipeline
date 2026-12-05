@@ -23,7 +23,7 @@ def job_board_settings(defaults: dict[str, Any]) -> dict[str, Any]:
         "enabled": True,
         "boards_path": "job_boards.json",
         "concurrency": 8,
-        "budget_seconds": 900,
+        "boards_budget_seconds": 900,
         "stapply_enabled": True,
         "simplify_enabled": True,
     }
@@ -144,27 +144,3 @@ async def poll_boards(
                 f"ATS budget ran out: {skipped}/{len(boards)} boards never polled this run"
             )
     return collection.jobs, stats
-
-
-async def collect_job_boards(
-    config_path: Path, defaults: dict[str, Any]
-) -> tuple[list[NormalizedJob], dict[str, int], list[SimplifyListing]]:
-    """Single-process mode: discover boards, then poll all of them in one budget.
-
-    A failed board, or an unavailable Stapply snapshot, is logged and counted but
-    never fails the campaign: it is retried next run, and jobs already collected
-    stay live until the normal 14-day expiry.
-    """
-    settings = job_board_settings(defaults)
-    if not settings["enabled"]:
-        log("ATS stage disabled")
-        return [], {}, []
-    scope = AtsScope()
-    found = await discover_boards(config_path, settings, scope)
-    jobs, stats = await poll_boards(
-        found.boards,
-        scope,
-        concurrency=int(settings["concurrency"]),
-        budget_seconds=float(settings["budget_seconds"]),
-    )
-    return [*jobs, *found.stapply_jobs], {**found.stats, **stats}, found.simplify_listings

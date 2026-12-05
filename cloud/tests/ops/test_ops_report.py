@@ -106,7 +106,7 @@ def test_markdown_lists_sources_database_types_and_failures():
 
 def test_history_row_carries_database_types_and_links():
     row = history_row(REPORT)
-    assert row["db_live"] == 6000 and row["db_new"] == 130 and row["db_closed"] == 25
+    assert row["db_live"] == 6000 and row["db_new"] == 130 and row["db_archived"] == 40
     assert row["sources"] == {"indeed": 2500}
     assert row["run_url"].endswith("/actions/runs/123")
     assert row["log_key"] == "ops/logs/123-2.log"
@@ -188,8 +188,8 @@ class FakeDb:
     """Answers each query by the first marker it contains."""
 
     ANSWERS = [
-        ("count(*) FILTER (WHERE j.status IN (1, 2) AND j.source_count", [(100, 90, 10, 12)]),
-        ("j.created_at >= %s),", [(7, 30, 2)]),
+        ("count(*) FILTER (WHERE j.source_count > 1)", [(100, 12)]),
+        ("j.created_at >= %s),", [(7, 30)]),
         ("FROM job_sources s", [("indeed", 50, 40, 5), ("greenhouse", 45, 45, 2)]),
         ("unnest(j.job_subcategories)", [("backend", 20)]),
         ("length(j.description)", [(3, 4, 20, 1, 2)]),
@@ -225,13 +225,9 @@ class _Rows:
 
 def test_collect_db_stats_shapes_the_report():
     stats = collect_db_stats(FakeDb(), "2026-11-21T00:00:00Z")
-    assert (stats["jobs_total"], stats["jobs_live"], stats["jobs_closed"]) == (100, 90, 10)
+    assert (stats["jobs_total"], stats["jobs_live"]) == (100, 100)
     assert stats["jobs_multi_source"] == 12
-    assert (
-        stats["jobs_new_this_run"],
-        stats["jobs_updated_this_run"],
-        stats["jobs_closed_this_run"],
-    ) == (7, 30, 2)
+    assert (stats["jobs_new_this_run"], stats["jobs_updated_this_run"]) == (7, 30)
     assert stats["sources"]["indeed"] == {"live_jobs": 50, "seen_this_run": 40, "new_this_run": 5}
     assert stats["breakdowns"]["subcategory_top"] == {"backend": 20}
     assert stats["quality"]["with_salary"] == 20

@@ -396,25 +396,3 @@ def format_location_display(location: Location, fallback: str | None = None) -> 
         ]
         return ", ".join(part for part in parts if part) or fallback
     return fallback or location.city
-
-
-def clean_location_display(value: str | None, *, known_country: str | None = None) -> str | None:
-    """Return one user-facing spelling for a raw job location."""
-    if not value or not value.strip():
-        return None
-    raw = value.strip()
-    return format_location_display(parse_location(raw, known_country=known_country), fallback=raw)
-
-
-def normalize_region_code(value: str | None, country_code: str | None) -> str | None:
-    if not value:
-        return None
-    key = _norm_key(value)
-    cands = _REGIONS_BY_KEY.get(key) or []
-    if country_code:
-        for cand in cands:
-            if cand.country_code == country_code and cand.region_code:
-                return cand.region_code
-    if cands and cands[0].region_code:
-        return cands[0].region_code
-    return value.strip().upper()

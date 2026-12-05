@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, date, datetime
+from datetime import date
 
 import pandas as pd
 import pytest
@@ -53,13 +53,16 @@ def test_pandas_missing_value_becomes_none() -> None:
     assert clean_scalar(pd.NA) is None
 
 
-def test_job_type_enums_become_json_safe_canonical_values() -> None:
+def test_job_type_enums_become_json_safe_and_unused_columns_are_dropped() -> None:
+    assert clean_scalar([JobType.INTERNSHIP, JobType.FULL_TIME]) == ["internship", "fulltime"]
     frame = stabilize_jobspy_frame(
         pd.DataFrame(
             [
                 {
                     **sample_row(),
                     "job_type": [JobType.INTERNSHIP, JobType.FULL_TIME],
+                    "job_level": "Internship",
+                    "listing_type": "sponsored",
                 }
             ]
         )
@@ -67,7 +70,9 @@ def test_job_type_enums_become_json_safe_canonical_values() -> None:
 
     record = dataframe_to_records(frame)[0]
 
-    assert record["job_type"] == ["internship", "fulltime"]
+    assert "job_type" not in record
+    assert "job_level" not in record
+    assert "listing_type" not in record
     assert normalize_record(record).source == "indeed"
     json.dumps(record)
 
@@ -144,7 +149,6 @@ def test_linkedin_detail_merge_preserves_current_card_metadata() -> None:
         }
     )
     job = normalize_record(row)
-    fetched_at = datetime(2026, 9, 2, tzinfo=UTC)
 
     merged = merge_linkedin_details(
         job,
@@ -153,13 +157,12 @@ def test_linkedin_detail_merge_preserves_current_card_metadata() -> None:
             "description": "Cached full job description",
             "job_url_direct": "https://apply.example/jobs/123",
         },
-        fetched_at=fetched_at,
     )
 
     assert merged.title == "Current title"
     assert merged.description == "Cached full job description"
     assert merged.direct_url == "https://apply.example/jobs/123"
-    assert merged.details_fetched_at == fetched_at
+    assert merged.raw == {}
 
 
 def test_linkedin_detail_merge_cleans_job_type_enums_for_snapshot_payload() -> None:

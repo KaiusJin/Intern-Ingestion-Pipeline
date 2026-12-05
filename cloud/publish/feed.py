@@ -23,7 +23,7 @@ def collect_changes(db, previous_version):
                 SELECT coalesce(jsonb_agg(to_jsonb(item) ORDER BY s.source_fingerprint),
                                 '[]') AS sources,
                        jsonb_object_agg(encode(s.source_fingerprint,'hex'), jsonb_build_object(
-                           'last_seen_at', s.last_seen_at, 'last_payload_hash', s.last_payload_hash
+                           'last_seen_at', s.last_seen_at
                        )) AS observations
                 FROM job_sources s CROSS JOIN LATERAL (SELECT {source_fields}) item
                 WHERE s.job_id=j.id

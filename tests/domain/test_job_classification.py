@@ -2,58 +2,42 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from ingestion_domain.classification import (
-    JobCategory,
-    OpportunityType,
-    ScheduleType,
-    classify_job,
-)
+from ingestion_domain.classification import JobCategory, classify_job
 from ingestion_domain.location import parse_location
 from ingestion_domain.normalization import annualize_salary
 from ingestion_domain.salary import extract_salary_from_description
 
 
-def test_coop_is_separate_from_full_time_schedule() -> None:
+def test_classify_job_extracts_category_subcategories_and_skills() -> None:
     result = classify_job(
         title="Backend Software Developer Co-op",
         description=(
             "Full-time 4 month placement. Build REST APIs with Python, FastAPI, AWS, "
-            "PostgreSQL and Docker. Currently pursuing a bachelor's degree. "
-            "Requires 2-3 years of experience."
+            "PostgreSQL and Docker."
         ),
-        employment_types=["full_time", "internship"],
-        work_mode="hybrid",
     )
 
-    assert result.opportunity_type is OpportunityType.CO_OP
-    assert result.primary_schedule_type is ScheduleType.FULL_TIME
     assert result.job_category is JobCategory.SOFTWARE_ENGINEERING
     assert "backend" in result.job_subcategories
     assert {"python", "fastapi", "aws", "postgresql", "docker"} <= set(result.skill_tags)
-    assert {"co_op", "full_time", "hybrid"} <= set(result.display_tags)
 
 
-def test_internship_from_provider_type_when_title_is_student_role() -> None:
+def test_classify_job_matches_data_ai_category_and_bi_skills() -> None:
     result = classify_job(
         title="Data Analyst Student",
         description="Work with SQL, Python, Tableau and Power BI.",
-        employment_types=["internship", "part_time"],
     )
 
-    assert result.opportunity_type is OpportunityType.INTERNSHIP
-    assert result.primary_schedule_type is ScheduleType.PART_TIME
     assert result.job_category is JobCategory.DATA_AI
     assert {"sql", "python", "tableau", "power_bi"} <= set(result.skill_tags)
 
 
-def test_regular_senior_role_does_not_become_internship() -> None:
+def test_classify_job_matches_cloud_devops_category() -> None:
     result = classify_job(
         title="Senior Platform Engineer",
         description="Kubernetes, Terraform, AWS and site reliability engineering.",
-        employment_types=["full_time"],
     )
 
-    assert result.opportunity_type is OpportunityType.REGULAR
     assert result.job_category is JobCategory.CLOUD_DEVOPS
 
 
@@ -75,7 +59,6 @@ def test_skill_matching_does_not_confuse_java_and_javascript() -> None:
     result = classify_job(
         title="Java Developer",
         description="Develop Spring Boot services.",
-        employment_types=["full_time"],
     )
 
     assert "java" in result.skill_tags
