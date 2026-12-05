@@ -225,7 +225,7 @@ class _Rows:
 
 def test_collect_db_stats_shapes_the_report():
     stats = collect_db_stats(FakeDb(), "2026-11-21T00:00:00Z")
-    assert (stats["jobs_total"], stats["jobs_live"]) == (100, 100)
+    assert stats["jobs_live"] == 100
     assert stats["jobs_multi_source"] == 12
     assert (stats["jobs_new_this_run"], stats["jobs_updated_this_run"]) == (7, 30)
     assert stats["sources"]["indeed"] == {"live_jobs": 50, "seen_this_run": 40, "new_this_run": 5}

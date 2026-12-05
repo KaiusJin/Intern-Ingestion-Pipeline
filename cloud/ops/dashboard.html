@@ -201,7 +201,7 @@
     <section data-tab="trends" hidden>
       <h2>Trends (dashed line = selected run)</h2>
       <div class="grid">
-        <div class="panel"><h3>Jobs in database (live, total) and feed</h3><div id="liveChart"></div><div class="legend" id="liveLegend"></div></div>
+        <div class="panel"><h3>Jobs in database and feed</h3><div id="liveChart"></div><div class="legend" id="liveLegend"></div></div>
         <div class="panel"><h3>New and archived jobs per run</h3><div id="newChart"></div><div class="legend" id="newLegend"></div></div>
         <div class="panel"><h3>Jobs collected per collector</h3><div id="sourceChart"></div><div class="legend" id="sourceLegend"></div></div>
         <div class="panel"><h3>ATS boards never polled, and 429 responses</h3><div id="skipChart"></div><div class="legend" id="skipLegend"></div></div>
@@ -287,8 +287,7 @@ function shardInfo(name, s) {
     }
     if (st.ats_boards_failed) work.push(`<span class="warn">${num(st.ats_boards_failed)} failed</span>`);
     if (st.ats_boards_missing) work.push(`${num(st.ats_boards_missing)} gone`);
-    if (st.ats_boards_truncated) work.push(`${num(st.ats_boards_truncated)} truncated`);
-    const listed = sum(...Object.entries(st).filter(([k]) => /^ats_.*_postings_listed$/.test(k)).map(([, v]) => v));
+      const listed = sum(...Object.entries(st).filter(([k]) => /^ats_.*_postings_listed$/.test(k)).map(([, v]) => v));
     if (listed) work.push(`${num(listed)} postings scanned`);
   }
   if (st.succeeded != null || st.failed != null) {
@@ -428,8 +427,8 @@ function renderOverview(r, row, prev) {
 
   const sal = r.salary_stats || {}, term = r.recruiting_term_stats || {}, dd = r.dedupe_seconds || {}, q = r.query_stats || {};
   const rows = [
-    ["Salary: from source / regex / none / failed", [sal.structured, sal.regex, sal.not_found, sal.failed].map(num).join(" / ")],
-    ["Recruiting term: regex / none / cached / failed", [term.regex, term.not_found, term.cached, term.failed].map(num).join(" / ")],
+    ["Salary: from source / regex / none", [sal.structured, sal.regex, sal.not_found].map(num).join(" / ")],
+    ["Recruiting term: regex / none", [term.regex, term.not_found].map(num).join(" / ")],
     ["Simplify / Stapply download, ATS polling (s, summed over shards)", [q.simplify_seconds, q.stapply_seconds, q.ats_seconds].map(num).join(" / ")],
     ...Object.entries(dd).map(([k, v]) => [`Dedupe: ${label(k)}`, `${Number(v).toFixed(1)} s`]),
   ];
@@ -616,7 +615,7 @@ function chart(chartEl, legendEl, runs, pick, mark, opts = {}) {
 function renderTrends() {
   const runs = [...runHistory].reverse().filter((r) => r.at);
   const mark = runHistory[selected]?.at;
-  chart($("liveChart"), $("liveLegend"), runs, (r) => ({ live: r.db_live, total: r.db_total, feed: r.feed_jobs }), mark, { keys: ["live", "total", "feed"] });
+  chart($("liveChart"), $("liveLegend"), runs, (r) => ({ live: r.db_live, feed: r.feed_jobs }), mark, { keys: ["live", "feed"] });
   chart($("newChart"), $("newLegend"), runs, (r) => ({ new: r.db_new ?? r.created, archived: r.db_archived }), mark, { keys: ["new", "archived"] });
   chart($("sourceChart"), $("sourceLegend"), runs, (r) => r.sources, mark);
   chart($("skipChart"), $("skipLegend"), runs, (r) => ({ "boards never polled": r.ats_boards_skipped, "429 responses": r.rate_limited }), mark,

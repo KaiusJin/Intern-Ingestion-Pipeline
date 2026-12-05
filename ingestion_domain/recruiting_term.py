@@ -88,24 +88,6 @@ _MONTH_NUMBERS["sept"] = 9
 class RecruitingTerm:
     season: RecruitingSeason
     year: int
-    source: str
-    evidence: str
-
-
-def extract_recruiting_term_regex(
-    title: str,
-    description: str | None,
-) -> RecruitingTerm | None:
-    """Extract one explicit season/year pair, preferring the job title."""
-
-    return normalize_recruiting_term(title, description).primary_term
-
-
-@dataclass(frozen=True, slots=True)
-class RecruitingTermNormalization:
-    primary_term: RecruitingTerm | None
-    covered_terms: tuple[RecruitingTerm, ...] = ()
-    score: int = 0
 
 
 def _month_season(month: int) -> RecruitingSeason:
@@ -126,13 +108,13 @@ def _date_field(text: str, start: int, end: int) -> str:
     return field
 
 
-def normalize_recruiting_term(
+def extract_recruiting_term_regex(
     title: str, description: str | None = None
-) -> RecruitingTermNormalization:
-    """Score work dates and distinguish start term from all covered work terms.
+) -> RecruitingTerm | None:
+    """The work term a posting starts in, scored over title and description dates.
 
-    Month-based coverage uses Winter Jan-Apr, Summer May-Aug, Fall Sep-Dec.
-    Duration-only coverage is explicitly marked inferred; no year is invented.
+    Month ranges map to Winter Jan-Apr, Summer May-Aug, Fall Sep-Dec; a posting
+    whose best-scored dates disagree, or that names two seasons, gets no term.
     """
     candidates = []
     for text, source in [(title, "regex_title"), (description or "", "regex_description")]:
@@ -273,9 +255,8 @@ def normalize_recruiting_term(
             score -= 6 * bool(re.search(r"\bbenefits effective\b", near80, re.I))
             if score < 6:
                 continue
-            covered = tuple(RecruitingTerm(s, y, source, match.group(0)) for s, y in terms)
             # A named A/B term does not establish which season starts first.
-            primary = None if named and len(covered) > 1 else covered[0]
+            primary = None if named and len(terms) > 1 else RecruitingTerm(*terms[0])
             priority = (
                 0 if starts or period else 1 if source == "regex_title" else 2 if inferred else 3
             )
@@ -284,17 +265,15 @@ def normalize_recruiting_term(
                     priority,
                     -score,
                     match.start(),
-                    RecruitingTermNormalization(primary, covered, score),
+                    primary,
                 )
             )
     if not candidates:
-        return RecruitingTermNormalization(None)
+        return None
     candidates.sort(key=lambda item: item[:3])
     best = candidates[0]
-    ties = [c[3] for c in candidates if c[:2] == best[:2]]
-    keys = {(c.primary_term.season, c.primary_term.year) if c.primary_term else None for c in ties}
-    if len(keys) > 1:
-        return RecruitingTermNormalization(None)
+    if len({c[3] for c in candidates if c[:2] == best[:2]}) > 1:
+        return None
     return best[3]
 
 

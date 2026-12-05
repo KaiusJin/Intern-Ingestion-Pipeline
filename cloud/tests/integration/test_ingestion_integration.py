@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -22,6 +22,10 @@ from ingestion_domain.normalized_job import (
 )
 
 
+def _as_datetime(value: Any) -> datetime:
+    return datetime.fromisoformat(value) if isinstance(value, str) else value
+
+
 class _FakeResult:
     def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
         self._rows = rows or []
@@ -36,7 +40,6 @@ class FakePostgresPool:
     def __init__(self) -> None:
         self.jobs: dict[int, dict[str, Any]] = {}
         self.job_sources: dict[int, dict[str, Any]] = {}
-        self.runs: dict[int, dict[str, int]] = {}
         self.write_queries: list[str] = []
         self._next_job_id = 1
         self._next_source_id = 1
@@ -67,7 +70,7 @@ class _FakeConnection:
             return _FakeResult()
 
         if "WITH INCOMING(SOURCE_FINGERPRINT, HAS_DESCRIPTION)" in upper:
-            fps, has_descs = params
+            fps, has_descs, seen_at, _ = params
             by_fp = {bytes(s["source_fingerprint"]): s for s in self._db.job_sources.values()}
             skipped = []
             for fp, has_desc in zip(fps, has_descs, strict=True):
@@ -76,6 +79,8 @@ class _FakeConnection:
                     continue
                 job = self._db.jobs[src["job_id"]]
                 if (not has_desc) or bool((job.get("description") or "").strip()):
+                    for row in (src, job):
+                        row["last_seen_at"] = max(_as_datetime(row["last_seen_at"]), seen_at)
                     skipped.append({"source_fingerprint": bytes(fp).hex()})
             return _FakeResult(skipped)
 
@@ -111,18 +116,6 @@ class _FakeConnection:
                     ]
                     out.append(row)
             return _FakeResult(out)
-
-        if upper.startswith("UPDATE INGESTION_RUNS"):
-            fetched, created, merged, updated, unchanged, run_id = params
-            run = self._db.runs.setdefault(
-                run_id, {"fetched": 0, "created": 0, "merged": 0, "updated": 0, "unchanged": 0}
-            )
-            run["fetched"] += fetched
-            run["created"] += created
-            run["merged"] += merged
-            run["updated"] += updated
-            run["unchanged"] += unchanged
-            return _FakeResult()
 
         if upper.startswith("INSERT INTO"):
             self._db.write_queries.append(text)
@@ -224,7 +217,6 @@ def test_same_batch_cross_source_merge_and_single_finalization(monkeypatch) -> N
     report = asyncio.run(
         run_ingestion_pipeline(
             pool=db,
-            run_id=1,
             jobs=[linkedin_job, indeed_job],
             scraped_at=datetime(2026, 10, 2, tzinfo=UTC),
             batch_size=50,
@@ -266,7 +258,7 @@ def test_repeat_source_skips_with_zero_writes_and_backfills_missing_jd_once() ->
     # Round 1: both created.
     r1 = asyncio.run(
         run_ingestion_pipeline(
-            pool=db, run_id=1, jobs=[with_jd, missing_jd], scraped_at=now, batch_size=50
+            pool=db, jobs=[with_jd, missing_jd], scraped_at=now, batch_size=50
         )
     )
     assert dict(+r1.outcomes) == {"created": 2}
@@ -281,7 +273,6 @@ def test_repeat_source_skips_with_zero_writes_and_backfills_missing_jd_once() ->
     r2 = asyncio.run(
         run_ingestion_pipeline(
             pool=db,
-            run_id=2,
             jobs=[with_jd, missing_jd_filled],
             scraped_at=now,
             batch_size=50,
@@ -298,23 +289,26 @@ def test_repeat_source_skips_with_zero_writes_and_backfills_missing_jd_once() ->
     )
     assert (backfilled["recruiting_season"], backfilled["recruiting_year"]) == ("winter", 2027)
 
-    # Round 3: both now have JDs, so re-ingesting triggers ZERO write queries.
+    # Round 3: both now have JDs, so re-ingesting rewrites no row; it only marks them seen.
     writes_before_r3 = len(db.write_queries)
+    later = now + timedelta(days=1)
     r3 = asyncio.run(
         run_ingestion_pipeline(
             pool=db,
-            run_id=3,
             jobs=[
                 with_jd,
                 missing_jd_filled.model_copy(update={"description": "Even longer JD text..."}),
             ],
-            scraped_at=now,
+            scraped_at=later,
             batch_size=50,
         )
     )
     assert dict(+r3.outcomes) == {"unchanged": 2}
     assert len(db.write_queries) == writes_before_r3
     assert writes_after_r1 < writes_before_r3
+    assert {row["last_seen_at"] for row in [*db.jobs.values(), *db.job_sources.values()]} == {
+        later
+    }
 
 
 def test_cross_batch_merge_preserves_atomic_salary_location_and_work_mode() -> None:
@@ -350,7 +344,6 @@ def test_cross_batch_merge_preserves_atomic_salary_location_and_work_mode() -> N
     report = asyncio.run(
         run_ingestion_pipeline(
             pool=db,
-            run_id=1,
             jobs=[indeed_batch1, linkedin_batch2],
             scraped_at=now,
             batch_size=1,

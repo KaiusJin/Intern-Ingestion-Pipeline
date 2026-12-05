@@ -444,18 +444,14 @@ def _lines(path: Path) -> list[dict[str, Any]]:
 def test_first_run_is_full_baseline_then_incremental(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    out = tmp_path / "out"
-    out.mkdir()
-    (out / "jobs.jsonl.gz").write_bytes(gzip.compress(b'{"legacy": true}\n'))
 
+    out = tmp_path / "out"
     first = _run(tmp_path, monkeypatch)
     assert first["mode"] == "full" and first["status"] == "ok"
     assert first["jobs"]["package"] == 1
-    assert first["legacy_archived"] and (out / first["legacy_archived"][0]).exists()
     assert (out / first["package"]["baseline_file"]).exists()
     raw = _lines(out / first["package"]["raw"]["file"])
     assert len(raw) == 1 and raw[0]["detail"]["jobPostingInfo"]["jobReqId"] == "R123"
-    assert not (out / "jobs.jsonl.gz").exists()  # moved to baseline/, not copied
     assert (
         raw[0]["source_fingerprint"]
         == _lines(out / first["package"]["file"])[0]["source_fingerprint"]

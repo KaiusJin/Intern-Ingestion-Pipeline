@@ -23,7 +23,7 @@ cloud/
 │   ├── jobspy/         Indeed + LinkedIn (derived from JobSpy, MIT) and stage.py
 │   └── job_boards/     Greenhouse / Lever / Ashby, SimplifyJobs, Stapply, and stage.py
 ├── pipeline/           Persist + dedupe, then salary and recruiting-term enrichment
-├── storage/            PostgreSQL repositories, checkpoint, lock and retention cleanup
+├── storage/            PostgreSQL repositories, dedupe, lock and retention cleanup
 ├── publish/            Versioned R2 feed
 ├── ops/                Run report, DB stats, source monitor, dashboard
 └── tests/              Mirrors the stage directories
@@ -34,7 +34,7 @@ Dependencies point one way:
 ```text
 run      → campaign, storage, publish, ops
 campaign → planning, sources, pipeline, storage, ops.monitor
-sources  → location, storage.collection_cache, ingestion_domain
+sources  → location, ingestion_domain
 planning, storage → location
 location → ingestion_domain (the Location model only)
 pipeline → storage
@@ -58,10 +58,10 @@ workday (CSC package fetch) ─────────────────�
 
 | Job | Command | Database / secrets |
 |---|---|---|
-| `plan` | `python -m cloud.parallel plan work/plan` | Read-only `DATABASE_URL` for the sweep window and the LinkedIn IDs seen in the last 24 h (`linkedin_seen_window_seconds`) |
+| `plan` | `python -m cloud.parallel plan work/plan` | Read-only `DATABASE_URL` for the sweep window and the LinkedIn and Greenhouse IDs already stored with a JD |
 | `discover` | `python -m cloud.parallel discover work/discover` | None. Registry + SimplifyJobs + Stapply → `boards.json`, `stapply.jsonl.gz`, `simplify.json` |
 | `indeed` | `collect indeed --plan … --out out` | None |
-| `linkedin` × term × country | `collect linkedin <country>-<term-slug> --plan … --out out` | None. One search term in one country (e.g. `us-software-engineer-intern`), up to `max_results_by_source.linkedin` (60) cards in pages of 10. Only an empty page ends the query; a failed page is retried at the same offset, and every page logs requested/returned/new counts. Cards whose ID was seen in the last 24 h are **discarded** (by ID only; content changes are ignored). Then JDs for the remaining cards |
+| `linkedin` × term × country | `collect linkedin <country>-<term-slug> --plan … --out out` | None. One search term in one country (e.g. `us-software-engineer-intern`), up to `max_results_by_source.linkedin` (60) cards in pages of 10. Only an empty page ends the query; a failed page is retried at the same offset, and every page logs requested/returned/new counts. Cards whose ID is already stored with a JD are **discarded** (by ID only; content changes are ignored). Then JDs for the remaining cards |
 | `linkedin-details` | `collect linkedin-details --plan … --inputs … --out out` | None. After all LinkedIn shards: retries the JD of every LinkedIn job a shard returned without one. Same waits; budget `linkedin_details_budget_seconds`. If this step is missing, the jobs are still published (soft failure) |
 | `boards` | `collect boards --plan … --discover … --out out` | None. Budget `ats.boards_budget_seconds` |
 | `workday` (`csc-fetch`) | `python -m cloud.parallel fetch-workday out` | `CSC_SSH_*` only (no DB/R2 secrets). Reads `packages/index.jsonl` on CSC and downloads every package whose `run_id` is newer than `published_run_id.txt`, checks its `sha256`, and keeps the record with the longer JD per fingerprint. Reports the CSC run's board / HTTP counters, `needs_attention` and the age of the last finished run |

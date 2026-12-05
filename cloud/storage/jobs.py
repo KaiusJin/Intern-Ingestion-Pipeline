@@ -6,10 +6,9 @@ import json
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from time import perf_counter
 from typing import Any
 from uuid import UUID, uuid4
@@ -19,12 +18,8 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from cloud.location import format_location_display
-from cloud.storage.deduplication import (
-    CandidateJob,
-    DedupeAction,
-    choose_duplicate,
-)
-from ingestion_domain.classification import classify_job
+from cloud.storage.deduplication import CandidateJob, choose_duplicate
+from ingestion_domain.classification import JobCategory, classify_job
 from ingestion_domain.jobs import (
     CanonicalJobInput,
     normalize_canonical_job_description,
@@ -34,6 +29,14 @@ from ingestion_domain.recruiting_term import extract_recruiting_term_regex
 from ingestion_domain.salary import extract_salary_from_description
 
 
+class RunStatus(IntEnum):
+    """``ingestion_runs.status``; ``plan`` counts COMPLETE and PARTIAL as finished sweeps."""
+
+    COMPLETE = 1
+    PARTIAL = 2
+    FAILED = 3
+
+
 class IngestionOutcome(StrEnum):
     CREATED = "created"
     MERGED = "merged"
@@ -41,17 +44,12 @@ class IngestionOutcome(StrEnum):
     UNCHANGED = "unchanged"
 
 
-@dataclass(frozen=True, slots=True)
-class IngestionRun:
-    internal_id: int
-
-
 class DedupeTimings:
     """Client-side wall time for nonoverlapping phases of one ingestion run."""
 
     def __init__(self) -> None:
         self.seconds = dict.fromkeys(
-            ("normalize", "locks", "source_lookup", "candidates", "writes", "bulk_refresh"), 0.0
+            ("normalize", "locks", "skip_existing", "source_lookup", "candidates", "writes"), 0.0
         )
 
     @contextmanager
@@ -77,31 +75,27 @@ class JobIngestionRepository:
         self.timings = timings if timings is not None else DedupeTimings()
         self.enrichment_counts: Counter[str] = Counter()
 
-    async def start_run(
-        self,
-        *,
-        sources: list[str],
-        query: dict[str, Any],
-    ) -> IngestionRun:
+    async def start_run(self, *, campaign: str, sweep_number: int) -> int:
+        """Record a campaign; ``plan`` counts finished ones to schedule full sweeps."""
         async with self.pool.connection() as connection:
             row = await (
                 await connection.execute(
-                    """
-                    INSERT INTO ingestion_runs (
-                        sources, query
-                    )
-                    VALUES (%s, %s)
-                    RETURNING id
-                    """,
-                    (sources, Jsonb(query)),
+                    "INSERT INTO ingestion_runs (query) VALUES (%s) RETURNING id",
+                    (Jsonb({"campaign": campaign, "sweep_number": sweep_number}),),
                 )
             ).fetchone()
-        return IngestionRun(internal_id=row["id"])
+        return row["id"]
+
+    async def finish_run(self, run_id: int, *, status: RunStatus) -> None:
+        async with self.pool.connection() as connection:
+            await connection.execute(
+                "UPDATE ingestion_runs SET status = %s WHERE id = %s",
+                (int(status), run_id),
+            )
 
     async def ingest_batch(
         self,
         *,
-        run_id: int,
         jobs: Iterable[CanonicalJobInput],
         scraped_at: datetime,
     ) -> Counter[str]:
@@ -136,12 +130,13 @@ class JobIngestionRepository:
                     (lock_keys,),
                 )
             occurrences = Counter(job.source.source_fingerprint for job in batch_jobs)
-            with self.timings.measure("bulk_refresh"):
+            with self.timings.measure("skip_existing"):
                 skipped_fingerprints = await self._skip_existing_sources(
                     connection,
                     jobs=[
                         job for job in batch_jobs if occurrences[job.source.source_fingerprint] == 1
                     ],
+                    scraped_at=scraped_at,
                 )
             counts[IngestionOutcome.UNCHANGED.value] += len(skipped_fingerprints)
             pending = [
@@ -155,25 +150,6 @@ class JobIngestionRepository:
                         connection, jobs=pending, scraped_at=scraped_at
                     )
                 )
-            await connection.execute(
-                """
-                UPDATE ingestion_runs
-                SET fetched_count = fetched_count + %s,
-                    created_count = created_count + %s,
-                    merged_count = merged_count + %s,
-                    updated_count = updated_count + %s,
-                    unchanged_count = unchanged_count + %s
-                WHERE id = %s
-                """,
-                (
-                    sum(counts.values()),
-                    counts[IngestionOutcome.CREATED.value],
-                    counts[IngestionOutcome.MERGED.value],
-                    counts[IngestionOutcome.UPDATED.value],
-                    counts[IngestionOutcome.UNCHANGED.value],
-                    run_id,
-                ),
-            )
         return counts
 
     async def _skip_existing_sources(
@@ -181,8 +157,13 @@ class JobIngestionRepository:
         connection: AsyncConnection,
         *,
         jobs: list[CanonicalJobInput],
+        scraped_at: datetime,
     ) -> set[str]:
-        """Return already-ingested fingerprints that do not need a missing-JD backfill."""
+        """Mark already-ingested sources seen and return those needing no JD backfill.
+
+        Only ``last_seen_at`` moves (``updated_at`` does not), so a known posting
+        costs one statement and no row rewrite.
+        """
 
         if not jobs:
             return set()
@@ -193,50 +174,27 @@ class JobIngestionRepository:
                 """
                 WITH incoming(source_fingerprint, has_description) AS (
                     SELECT * FROM unnest(%s::bytea[], %s::boolean[])
+                ),
+                skipped AS (
+                    SELECT js.id, js.job_id
+                    FROM job_sources js
+                    JOIN jobs j ON j.id = js.job_id
+                    JOIN incoming ON incoming.source_fingerprint = js.source_fingerprint
+                    WHERE NOT incoming.has_description
+                       OR (j.description IS NOT NULL AND btrim(j.description) <> '')
+                ),
+                seen_jobs AS (
+                    UPDATE jobs j SET last_seen_at = GREATEST(j.last_seen_at, %s)
+                    WHERE j.id IN (SELECT job_id FROM skipped)
                 )
-                SELECT encode(js.source_fingerprint, 'hex') AS source_fingerprint
-                FROM job_sources js
-                JOIN jobs j ON j.id = js.job_id
-                JOIN incoming ON incoming.source_fingerprint = js.source_fingerprint
-                WHERE NOT incoming.has_description
-                   OR (j.description IS NOT NULL AND btrim(j.description) <> '')
+                UPDATE job_sources js SET last_seen_at = GREATEST(js.last_seen_at, %s)
+                FROM skipped WHERE js.id = skipped.id
+                RETURNING encode(js.source_fingerprint, 'hex') AS source_fingerprint
                 """,
-                (fingerprints, has_descriptions),
+                (fingerprints, has_descriptions, scraped_at, scraped_at),
             )
         ).fetchall()
         return {row["source_fingerprint"] for row in rows}
-
-    async def finish_run(
-        self,
-        run_id: int,
-        *,
-        failed_count: int = 0,
-        error_summary: str | None = None,
-        partial: bool = False,
-    ) -> None:
-        async with self.pool.connection() as connection:
-            await connection.execute(
-                """
-                UPDATE ingestion_runs
-                SET status = CASE
-                        WHEN %s > 0 AND fetched_count = 0 THEN 3
-                        WHEN %s OR %s > 0 THEN 2
-                        ELSE 1
-                    END,
-                    finished_at = now(),
-                    failed_count = failed_count + %s,
-                    error_summary = %s
-                WHERE id = %s
-                """,
-                (
-                    failed_count,
-                    partial,
-                    failed_count,
-                    failed_count,
-                    error_summary,
-                    run_id,
-                ),
-            )
 
     async def _ingest_changed_batch(
         self,
@@ -312,9 +270,9 @@ class JobIngestionRepository:
                 outcome = IngestionOutcome.UPDATED
             else:
                 with self.timings.measure("candidates"):
-                    decision = choose_duplicate(incoming, batch_candidates(incoming, records))
-                if decision.action is DedupeAction.MERGE:
-                    job_id = decision.candidate_job_id
+                    match = choose_duplicate(incoming, batch_candidates(incoming, records))
+                if match is not None:
+                    job_id = match
                     current = records[job_id]
                     if refresh_canonical_fields(current, persisted, scraped_at):
                         needs_finalize.add(job_id)
@@ -401,7 +359,7 @@ class JobIngestionRepository:
         return counts
 
 
-SOURCE_OWNED_JOB_FIELDS = [
+JOB_FIELDS = [
     "title",
     "title_normalized",
     "company_name",
@@ -418,8 +376,6 @@ SOURCE_OWNED_JOB_FIELDS = [
     "work_mode",
     "salary_min",
     "salary_max",
-]
-JOB_FIELDS = SOURCE_OWNED_JOB_FIELDS + [
     "job_category",
     "job_subcategories",
     "skill_tags",
@@ -455,18 +411,19 @@ def job_values(incoming: CanonicalJobInput, scraped_at: datetime) -> dict[str, A
     salary = incoming.salary
     return {
         "title": incoming.title,
-        "title_normalized": incoming.title_normalized,
-        "company_name": incoming.company.name,
-        "company_normalized": incoming.company.normalized_name,
+        "title_normalized": incoming.dedupe.title_key,
+        "company_name": incoming.company_name,
+        "company_normalized": incoming.dedupe.company_key,
         "location_text": format_location_display(incoming.location),
         "city": incoming.location.city,
         "region_code": incoming.location.region_code,
         "country_code": incoming.location.country_code,
         "location_normalized": incoming.location.normalized,
         "work_mode": incoming.work_mode.value,
-        "job_category": incoming.job_category.value,
-        "job_subcategories": incoming.job_subcategories,
-        "skill_tags": incoming.skill_tags,
+        # Filled by finalize_canonical_job before the row is written.
+        "job_category": JobCategory.OTHER.value,
+        "job_subcategories": [],
+        "skill_tags": [],
         "date_posted": incoming.date_posted,
         "published_sort_at": incoming.published_sort_at,
         "description": incoming.description,

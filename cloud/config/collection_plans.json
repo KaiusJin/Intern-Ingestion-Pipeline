@@ -43,8 +43,6 @@
   "defaults": {
     "recent_hours": 48,
     "full_sweep_every": 30,
-    "page_size": 25,
-    "max_results_per_source": 40,
     "max_results_by_source": {"indeed": 1000, "linkedin": 60},
     "page_size_by_source": {"indeed": 1000, "linkedin": 10},
     "max_attempts": 3,
@@ -54,12 +52,10 @@
     "linkedin_shard_budget_seconds": 2700,
     "linkedin_details_budget_seconds": 2700,
     "ats": {
-      "enabled": true,
       "boards_path": "job_boards.json",
       "concurrency": 4,
       "boards_budget_seconds": 900,
-      "simplify_detail_budget_seconds": 600,
-      "stapply_enabled": true
+      "simplify_detail_budget_seconds": 600
     },
     "verbose": 1
   }

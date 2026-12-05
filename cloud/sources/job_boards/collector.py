@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import logging
 import random
 import threading
@@ -46,7 +45,6 @@ class AtsCollection:
     jobs: list[NormalizedJob]
     stats: Counter[str] = field(default_factory=Counter)
     failed_boards: list[str] = field(default_factory=list)
-    missing_boards: list[str] = field(default_factory=list)
 
 
 def host_key(board: Board) -> str:
@@ -141,7 +139,7 @@ def collect_ats_jobs(
     that fails is reported, never fatal. ``progress`` receives a status line at
     most every ``progress_every`` seconds, so a long shard is visible in its log.
     """
-    scope = dataclasses.replace(scope or Scope(), deadline=deadline, clock=clock)
+    scope = scope or Scope()
     if session_factory is None:
         import requests
 
@@ -205,11 +203,8 @@ def collect_ats_jobs(
                 logger.warning("ATS board %s failed: %s", label, error)
             elif not outcome.exists:
                 result.stats["boards_missing"] += 1
-                result.missing_boards.append(label)
             else:
                 result.stats["boards_ok"] += 1
-                if outcome.truncated:
-                    result.stats["boards_truncated"] += 1
                 result.stats[f"{board.provider}_postings_listed"] += outcome.listed
                 for job in outcome.jobs:
                     seen[job.source_fingerprint] = job

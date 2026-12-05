@@ -11,7 +11,7 @@ from enum import Enum
 from typing import Any, Literal
 
 import pandas as pd
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator
 
 from cloud.location import Location, parse_location, resolve_location
 from cloud.sources.jobspy.linkedin import LinkedIn
@@ -47,19 +47,12 @@ class JobSpyQuery(BaseModel):
     search_term: str
     location: str | None = None
     distance: int = Field(default=50, ge=0)
-    is_remote: bool = False
-    job_type: Literal["fulltime", "parttime", "internship", "contract"] | None = None
-    easy_apply: bool | None = None
     results_wanted: int = Field(default=20, ge=1, le=1000)
     country_indeed: str = "Canada"
     description_format: Literal["markdown", "html", "plain"] = "markdown"
     linkedin_fetch_description: bool = False
     offset: int = Field(default=0, ge=0)
     hours_old: int | None = Field(default=None, ge=1)
-    enforce_annual_salary: bool = False
-    proxies: list[str] | None = None
-    ca_cert: str | None = None
-    user_agent: str | None = None
     verbose: int = Field(default=1, ge=0, le=2)
 
     @field_validator("sites")
@@ -72,25 +65,6 @@ class JobSpyQuery(BaseModel):
         if unknown:
             raise ValueError(f"Unsupported JobSpy sources: {', '.join(unknown)}")
         return normalized
-
-    @model_validator(mode="after")
-    def validate_upstream_filter_combinations(self) -> JobSpyQuery:
-        if "indeed" in self.sites:
-            indeed_filter_groups = sum(
-                (
-                    self.hours_old is not None,
-                    self.job_type is not None or self.is_remote,
-                    self.easy_apply is not None,
-                )
-            )
-            if indeed_filter_groups > 1:
-                raise ValueError(
-                    "Indeed accepts only one of: hours_old, job_type/is_remote, easy_apply"
-                )
-
-        if "linkedin" in self.sites and self.hours_old is not None and self.easy_apply is not None:
-            raise ValueError("LinkedIn cannot combine hours_old with easy_apply")
-        return self
 
 
 class ScrapeResult(BaseModel):
@@ -106,20 +80,13 @@ def scrape_and_normalize(query: JobSpyQuery) -> tuple[pd.DataFrame, ScrapeResult
         search_term=query.search_term,
         location=query.location,
         distance=query.distance,
-        is_remote=query.is_remote,
-        job_type=query.job_type,
-        easy_apply=query.easy_apply,
         results_wanted=query.results_wanted,
         country_indeed=query.country_indeed,
-        proxies=query.proxies,
-        ca_cert=query.ca_cert,
         description_format=query.description_format,
         linkedin_fetch_description=query.linkedin_fetch_description,
         offset=query.offset,
         hours_old=query.hours_old,
-        enforce_annual_salary=query.enforce_annual_salary,
         verbose=query.verbose,
-        user_agent=query.user_agent,
     )
     stable_frame = stabilize_jobspy_frame(frame)
     records = dataframe_to_records(stable_frame)
@@ -185,12 +152,7 @@ def clean_scalar(value: Any) -> Any:
     if value is None:
         return None
     if isinstance(value, Enum):
-        enum_value = value.value
-        # JobSpy's JobType values are tuples of localized aliases. The first
-        # entry is its canonical wire value (for example, "fulltime").
-        if isinstance(enum_value, tuple) and enum_value:
-            enum_value = enum_value[0]
-        return clean_scalar(enum_value)
+        return clean_scalar(value.value)
     if isinstance(value, Mapping):
         return {str(key): clean_scalar(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -275,14 +237,11 @@ def fetch_linkedin_details(
     source_job_id: str,
     *,
     description_format: Literal["markdown", "html", "plain"] = "markdown",
-    proxies: list[str] | str | None = None,
-    ca_cert: str | None = None,
-    user_agent: str | None = None,
 ) -> dict[str, Any]:
     """Fetch one LinkedIn detail page after campaign-level ID deduplication."""
 
     job_id = source_job_id.removeprefix("li-")
-    scraper = LinkedIn(proxies=proxies, ca_cert=ca_cert, user_agent=user_agent)
+    scraper = LinkedIn()
     return scraper.get_job_details(job_id, DescriptionFormat(description_format))
 
 

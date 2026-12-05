@@ -1,4 +1,4 @@
-"""Shared post-collection persistence and enrichment pipeline."""
+"""Post-collection persistence: canonicalize, dedupe, enrich and write in batches."""
 
 from __future__ import annotations
 
@@ -22,14 +22,12 @@ class SalaryEnrichmentStats:
     structured: int = 0
     regex: int = 0
     not_found: int = 0
-    failed: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class RecruitingTermEnrichmentStats:
     regex: int = 0
     not_found: int = 0
-    failed: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +40,6 @@ class IngestionPipelineReport:
 async def run_ingestion_pipeline(
     *,
     pool: AsyncConnectionPool,
-    run_id: int,
     jobs: list[NormalizedJob],
     scraped_at: datetime,
     batch_size: int,
@@ -65,13 +62,11 @@ async def run_ingestion_pipeline(
         batch_started = perf_counter()
         with timings.measure("normalize"):
             batch = [
-                await asyncio.to_thread(
-                    canonical_job_from_normalized, job, scraped_at=scraped_at, classify=False
-                )
+                await asyncio.to_thread(canonical_job_from_normalized, job, scraped_at=scraped_at)
                 for job in jobs[offset : offset + batch_size]
             ]
         structured_salaries += sum(job.salary is not None for job in batch)
-        persisted = await repository.ingest_batch(run_id=run_id, jobs=batch, scraped_at=scraped_at)
+        persisted = await repository.ingest_batch(jobs=batch, scraped_at=scraped_at)
         pipeline_outcomes.update(persisted)
         processed = offset + len(batch)
         elapsed = perf_counter() - started
@@ -85,17 +80,15 @@ async def run_ingestion_pipeline(
     if after_persist is not None:
         after_persist(pipeline_outcomes)
 
-    enrichment = getattr(repository, "enrichment_counts", Counter())
+    enrichment = repository.enrichment_counts
     salary = SalaryEnrichmentStats(
         structured=structured_salaries,
         regex=enrichment["salary_regex"],
         not_found=enrichment["salary_not_found"],
-        failed=0,
     )
     recruiting_term = RecruitingTermEnrichmentStats(
         regex=enrichment["term_regex"],
         not_found=enrichment["term_not_found"],
-        failed=0,
     )
     return IngestionPipelineReport(
         outcomes=pipeline_outcomes,

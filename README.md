@@ -60,7 +60,7 @@ postings whose Workday job ID it has not seen, and ships **only those new jobs**
 │   ├── collector.py            # Per-pod workers, HttpClient (pacing, retries, metrics)
 │   ├── throttle.py             # Global limiter, pod breaker, 429 / Cloudflare give-up rules
 │   ├── seen.py                 # Job IDs already shipped + catalog of shipped jobs
-│   ├── raw.py                  # Raw Workday JSON of every shipped job
+│   ├── archive.py              # Raw Workday JSON of every shipped job
 │   ├── ops.py                  # HTTP metrics, CPU/memory/network, network identity
 │   ├── history.py              # Run history, 6-month retention, cross-run backoff
 │   ├── console.py              # Timestamped stdout + local log file (append only)
@@ -150,7 +150,7 @@ the same run), so each pod paces itself; a fixed total ceiling caps the process.
 | `result.json` | Latest finished run's summary (schema below) | overwritten |
 | `packages/<run_id>.jobs.jsonl.gz` | Every run's package: all jobs (full) or new jobs only (incremental) | 6 months |
 | `packages/index.jsonl` | One line per package: run_id, mode, status, times, file, jobs, `sha256`, `bytes`, `raw_file`. **Downstream reads this, not the directory.** | lines 6 months |
-| `baseline/<run_id>.full.jobs.jsonl.gz` | Every full package; `legacy-*` = a top-level `jobs.jsonl.gz` found on a run without a seen store | forever |
+| `baseline/<run_id>.full.jobs.jsonl.gz` | Every full package | forever |
 | `raw/<run_id>.jobs.jsonl.gz` | Unprocessed Workday JSON (listing row + detail payload) of every shipped job, keyed by `source_fingerprint` | 6 months |
 | `logs/<run_id>.log` | Progress every minute; HTTP / resources / hosts every 5 min; `RUN SUMMARY` | 6 months |
 | `history/runs.jsonl` | One line per run, including `crashed` and `skipped_backoff` runs (with `error`, `git_commit`) | lines 6 months |

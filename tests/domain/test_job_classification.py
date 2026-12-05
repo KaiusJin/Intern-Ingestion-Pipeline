@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from cloud.location import parse_location
 from ingestion_domain.classification import JobCategory, classify_job
-from ingestion_domain.location import parse_location
 from ingestion_domain.normalization import annualize_salary
 from ingestion_domain.salary import extract_salary_from_description
 

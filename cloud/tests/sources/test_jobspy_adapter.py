@@ -18,7 +18,7 @@ from cloud.sources.jobspy.adapter import (
     stabilize_jobspy_frame,
 )
 from cloud.sources.jobspy.shared import dispatch
-from cloud.sources.jobspy.shared.model import JobPost, JobResponse, JobType
+from cloud.sources.jobspy.shared.model import CompensationInterval, JobPost, JobResponse
 
 
 def sample_row() -> dict:
@@ -32,7 +32,6 @@ def sample_row() -> dict:
             "company": "Example Co",
             "location": "Toronto, ON, Canada",
             "date_posted": date(2026, 8, 24),
-            "job_type": "internship, fulltime",
             "salary_source": "direct_data",
             "interval": "hourly",
             "min_amount": 25.0,
@@ -53,14 +52,14 @@ def test_pandas_missing_value_becomes_none() -> None:
     assert clean_scalar(pd.NA) is None
 
 
-def test_job_type_enums_become_json_safe_and_unused_columns_are_dropped() -> None:
-    assert clean_scalar([JobType.INTERNSHIP, JobType.FULL_TIME]) == ["internship", "fulltime"]
+def test_enums_become_json_safe_and_unused_columns_are_dropped() -> None:
+    assert clean_scalar([CompensationInterval.HOURLY]) == ["hourly"]
     frame = stabilize_jobspy_frame(
         pd.DataFrame(
             [
                 {
                     **sample_row(),
-                    "job_type": [JobType.INTERNSHIP, JobType.FULL_TIME],
+                    "job_type": "internship",
                     "job_level": "Internship",
                     "listing_type": "sponsored",
                 }
@@ -126,16 +125,6 @@ def test_canonical_url_removes_tracking_parameters() -> None:
 def test_removed_sources_are_rejected(site: str) -> None:
     with pytest.raises(ValueError, match="Unsupported JobSpy sources"):
         JobSpyQuery(sites=[site], search_term="software engineer")
-
-
-def test_indeed_rejects_incompatible_filters() -> None:
-    with pytest.raises(ValueError, match="Indeed"):
-        JobSpyQuery(
-            sites=["indeed"],
-            search_term="software engineer",
-            job_type="internship",
-            hours_old=24,
-        )
 
 
 def test_linkedin_detail_merge_preserves_current_card_metadata() -> None:

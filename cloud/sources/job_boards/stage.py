@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,23 +19,11 @@ from ingestion_domain.normalized_job import NormalizedJob
 
 def job_board_settings(defaults: dict[str, Any]) -> dict[str, Any]:
     settings = {
-        "enabled": True,
         "boards_path": "job_boards.json",
         "concurrency": 8,
         "boards_budget_seconds": 900,
-        "stapply_enabled": True,
-        "simplify_enabled": True,
     }
     settings.update(defaults.get("ats") or {})
-    env = os.getenv("WCFI_ATS_ENABLED")
-    if env is not None:
-        settings["enabled"] = env.strip().lower() not in {"0", "false", "no", "off"}
-    env = os.getenv("WCFI_SIMPLIFY_ENABLED")
-    if env is not None:
-        settings["simplify_enabled"] = env.strip().lower() not in {"0", "false", "no", "off"}
-    env = os.getenv("WCFI_STAPPLY_ENABLED")
-    if env is not None:
-        settings["stapply_enabled"] = env.strip().lower() not in {"0", "false", "no", "off"}
     return settings
 
 
@@ -49,7 +36,7 @@ class BoardDiscovery:
 
 
 async def discover_boards(
-    config_path: Path, settings: dict[str, Any], scope: AtsScope
+    config_path: Path, settings: dict[str, Any]
 ) -> BoardDiscovery:
     """Local fallback registry (if present) + boards found in SimplifyJobs and Stapply."""
     boards_path = config_path.parent / settings["boards_path"]
@@ -57,44 +44,42 @@ async def discover_boards(
     stapply_jobs: list[NormalizedJob] = []
     stats: dict[str, int] = {}
     simplify_listings: list[SimplifyListing] = []
-    if settings["simplify_enabled"]:
-        simplify_started = time.monotonic()
-        try:
-            simplify = await asyncio.to_thread(fetch_simplify, scope)
-        except Exception as error:  # third-party list: never fail the campaign
-            log(f"SimplifyJobs lists skipped: {type(error).__name__}: {error}", "WARN")
-            stats["simplify_failed"] = 1
-        else:
-            simplify_listings = simplify.listings
-            stats.update({f"simplify_{k}": int(v) for k, v in simplify.stats.items()})
-            known = len(boards)
-            boards = merge_boards(boards, simplify.boards)
-            stats["ats_boards_from_simplify"] = len(boards) - known
-            stats["simplify_seconds"] = round(time.monotonic() - simplify_started)
-            log(
-                f"SimplifyJobs lists loaded: {len(simplify_listings)} in-scope listings, "
-                f"{len(boards) - known} new boards to poll"
-            )
-    if settings["stapply_enabled"]:
-        # Stapply backfills every ATS/career site this collector does not poll, and
-        # its Greenhouse/Lever/Ashby/Workday URLs reveal boards missing from the registry.
-        stapply_started = time.monotonic()
-        try:
-            stapply = await asyncio.to_thread(collect_stapply_jobs, scope)
-        except Exception as error:  # third-party dataset: never fail the campaign
-            log(f"Stapply backfill skipped: {type(error).__name__}: {error}", "WARN")
-            stats["stapply_failed"] = 1
-        else:
-            stapply_jobs = stapply.jobs
-            stats.update({f"stapply_{k}": int(v) for k, v in stapply.stats.items()})
-            known = len(boards)
-            boards = merge_boards(boards, stapply.boards)
-            stats["ats_boards_from_stapply"] = len(boards) - known
-            stats["stapply_seconds"] = round(time.monotonic() - stapply_started)
-            log(
-                f"Stapply backfill complete in {time.monotonic() - stapply_started:.1f}s: "
-                f"{len(stapply_jobs)} jobs, {len(boards) - known} new boards to poll"
-            )
+    simplify_started = time.monotonic()
+    try:
+        simplify = await asyncio.to_thread(fetch_simplify)
+    except Exception as error:  # third-party list: never fail the campaign
+        log(f"SimplifyJobs lists skipped: {type(error).__name__}: {error}", "WARN")
+        stats["simplify_failed"] = 1
+    else:
+        simplify_listings = simplify.listings
+        stats.update({f"simplify_{k}": int(v) for k, v in simplify.stats.items()})
+        known = len(boards)
+        boards = merge_boards(boards, simplify.boards)
+        stats["ats_boards_from_simplify"] = len(boards) - known
+        stats["simplify_seconds"] = round(time.monotonic() - simplify_started)
+        log(
+            f"SimplifyJobs lists loaded: {len(simplify_listings)} in-scope listings, "
+            f"{len(boards) - known} new boards to poll"
+        )
+    # Stapply backfills every ATS/career site this collector does not poll, and
+    # its Greenhouse/Lever/Ashby/Workday URLs reveal boards missing from the registry.
+    stapply_started = time.monotonic()
+    try:
+        stapply = await asyncio.to_thread(collect_stapply_jobs)
+    except Exception as error:  # third-party dataset: never fail the campaign
+        log(f"Stapply backfill skipped: {type(error).__name__}: {error}", "WARN")
+        stats["stapply_failed"] = 1
+    else:
+        stapply_jobs = stapply.jobs
+        stats.update({f"stapply_{k}": int(v) for k, v in stapply.stats.items()})
+        known = len(boards)
+        boards = merge_boards(boards, stapply.boards)
+        stats["ats_boards_from_stapply"] = len(boards) - known
+        stats["stapply_seconds"] = round(time.monotonic() - stapply_started)
+        log(
+            f"Stapply backfill complete in {time.monotonic() - stapply_started:.1f}s: "
+            f"{len(stapply_jobs)} jobs, {len(boards) - known} new boards to poll"
+        )
     return BoardDiscovery(boards, stapply_jobs, simplify_listings, stats)
 
 

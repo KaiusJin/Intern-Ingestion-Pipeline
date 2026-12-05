@@ -14,7 +14,7 @@ from cloud.storage.jobs import (
 from ingestion_domain.jobs import canonical_job_from_normalized
 
 
-def test_canonical_refresh_reclassifies_final_merged_evidence():
+def test_merged_content_is_reclassified_when_finalized():
     normalized = normalize_record(
         {
             "site": "indeed",
@@ -37,13 +37,14 @@ def test_canonical_refresh_reclassifies_final_merged_evidence():
             "work_mode": "unknown",
         }
     )
-    refresh_canonical_fields(current, canonical, datetime.now(UTC))
+    assert refresh_canonical_fields(current, canonical, datetime.now(UTC))
+    finalize_canonical_job(current)
 
     assert current["description"] == canonical.description
     assert current["job_category"] == "software_engineering"
 
 
-def test_existing_sources_are_skipped_without_writes():
+def test_existing_sources_are_skipped_and_only_marked_seen():
     class FakeResult:
         async def fetchall(self):
             return [{"source_fingerprint": "ab" * 32}]
@@ -80,13 +81,15 @@ def test_existing_sources_are_skipped_without_writes():
         JobIngestionRepository(None)._skip_existing_sources(
             connection,
             jobs=[canonical],
+            scraped_at=datetime.now(UTC),
         )
     )
 
     assert skipped == {"ab" * 32}
     assert len(connection.executed) == 1
-    assert "UPDATE" not in connection.executed[0][0]
-    assert "j.description IS NOT NULL" in connection.executed[0][0]
+    query = connection.executed[0][0]
+    assert "j.description IS NOT NULL" in query
+    assert query.count("SET last_seen_at") == 2 and "updated_at" not in query
 
 
 def test_merge_replaces_location_atomically_with_more_specific_place():
@@ -179,7 +182,6 @@ def test_merge_replaces_salary_atomically_as_a_group():
             }
         ),
         scraped_at=now,
-        classify=False,
     )
     hourly_min_only = canonical_job_from_normalized(
         normalize_record(
@@ -196,7 +198,6 @@ def test_merge_replaces_salary_atomically_as_a_group():
             }
         ),
         scraped_at=now,
-        classify=False,
     )
     yearly_range = canonical_job_from_normalized(
         normalize_record(
@@ -214,7 +215,6 @@ def test_merge_replaces_salary_atomically_as_a_group():
             }
         ),
         scraped_at=now,
-        classify=False,
     )
 
     # Empty salary receives the entire incoming hourly salary pair atomically.
@@ -244,7 +244,6 @@ def test_finalize_canonical_job_runs_classification_and_regex_once():
             }
         ),
         scraped_at=now,
-        classify=False,
     )
     row = job_values(canonical, now)
     assert row["job_category"] == "other"

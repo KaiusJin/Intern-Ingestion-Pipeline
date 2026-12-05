@@ -24,7 +24,7 @@ jobs = scrape_jobs(
 ```
 
 Shared code provides query models, result normalization, Requests sessions,
-proxy rotation, retries, HTML conversion, and salary parsing. No other provider
+HTML conversion, and salary parsing. No other provider
 registration or provider-specific query parameters are included.
 
 Upstream authorship and MIT license terms are preserved in [LICENSE](LICENSE).

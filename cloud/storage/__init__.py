@@ -2,12 +2,12 @@
 
 from cloud.storage.jobs import (
     IngestionOutcome,
-    IngestionRun,
     JobIngestionRepository,
+    RunStatus,
 )
 
 __all__ = [
     "IngestionOutcome",
-    "IngestionRun",
     "JobIngestionRepository",
+    "RunStatus",
 ]

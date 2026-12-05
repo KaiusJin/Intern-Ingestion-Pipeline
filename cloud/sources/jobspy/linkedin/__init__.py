@@ -12,7 +12,6 @@ from bs4.element import Tag
 from cloud.sources.jobspy.shared.exception import LinkedInException, LinkedInRateLimitException
 from cloud.sources.jobspy.linkedin.constant import headers
 from cloud.sources.jobspy.linkedin.request import request_gate
-from cloud.sources.jobspy.linkedin.util import job_type_code
 from cloud.sources.jobspy.shared.model import (
     JobPost,
     Location,
@@ -39,20 +38,13 @@ class LinkedIn(Scraper):
     base_url = "https://www.linkedin.com"
     jobs_per_page = 25
 
-    def __init__(
-        self, proxies: list[str] | str | None = None, ca_cert: str | None = None, user_agent: str | None = None
-    ):
+    def __init__(self):
         """
         Initializes LinkedInScraper with the LinkedIn job search url
         """
-        super().__init__(Site.LINKEDIN, proxies=proxies, ca_cert=ca_cert)
-        self.session = create_session(
-            proxies=self.proxies,
-            ca_cert=ca_cert,
-            # Shared request_gate owns 429 retries; avoid nested HTTP retries.
-            has_retry=False,
-            clear_cookies=True,
-        )
+        super().__init__(Site.LINKEDIN)
+        # The shared request_gate owns 429 retries; the session never retries.
+        self.session = create_session(clear_cookies=True)
         self.session.headers.update(headers)
         self.scraper_input = None
         self.job_url_direct_regex = re.compile(r'(?<=\?url=)[^"]+')
@@ -83,20 +75,8 @@ class LinkedIn(Scraper):
                 "keywords": scraper_input.search_term,
                 "location": scraper_input.location,
                 "distance": scraper_input.distance,
-                "f_WT": 2 if scraper_input.is_remote else None,
-                "f_JT": (
-                    job_type_code(scraper_input.job_type)
-                    if scraper_input.job_type
-                    else None
-                ),
                 "pageNum": 0,
                 "start": start,
-                "f_AL": "true" if scraper_input.easy_apply else None,
-                "f_C": (
-                    ",".join(map(str, scraper_input.linkedin_company_ids))
-                    if scraper_input.linkedin_company_ids
-                    else None
-                ),
             }
             if seconds_old is not None:
                 params["f_TPR"] = f"r{seconds_old}"
@@ -115,8 +95,6 @@ class LinkedIn(Scraper):
             except LinkedInRateLimitException:
                 raise
             except Exception as e:
-                if "Proxy responded with" in str(e):
-                    raise LinkedInException("LinkedIn: Bad proxy") from e
                 raise LinkedInException(f"LinkedIn search failed: {e}") from e
             if response.status_code not in range(200, 400):
                 raise LinkedInException(

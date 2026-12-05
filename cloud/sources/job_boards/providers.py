@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import html
 import re
-import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Protocol
@@ -35,12 +33,8 @@ class HttpGet(Protocol):
 
 @dataclass
 class Scope:
-    deadline: float | None = None  # clock() value; long boards stop early
-    clock: Callable[[], float] = time.monotonic
+    # Greenhouse job IDs already stored with a JD: their detail request is skipped.
     seen_greenhouse_ids: frozenset[str] = frozenset()
-
-    def expired(self) -> bool:
-        return self.deadline is not None and self.clock() > self.deadline
 
 
 @dataclass
@@ -48,7 +42,6 @@ class BoardResult:
     jobs: list[NormalizedJob]
     listed: int  # postings on the board before filtering
     exists: bool = True
-    truncated: bool = False  # stopped at the deadline; the rest is polled next run
 
 
 def html_to_markdown(value: str | None) -> str | None:

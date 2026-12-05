@@ -23,8 +23,8 @@ def _definition(name: str, source: str) -> dict:
             "location": "Canada",
             "country_indeed": "Canada",
         },
-        "page_size": 1,
-        "max_results_per_source": 1,
+        "page_size_by_source": {source: 1},
+        "max_results_by_source": {source: 1},
     }
 
 
@@ -272,8 +272,8 @@ def test_short_page_ends_the_query_without_a_second_pass(monkeypatch) -> None:
     monkeypatch.setattr(stage, "scrape_checked", scrape)
     definition = {
         **_definition("indeed-all", "indeed"),
-        "page_size": 1000,
-        "max_results_per_source": 1000,
+        "page_size_by_source": {"indeed": 1000},
+        "max_results_by_source": {"indeed": 1000},
     }
 
     jobs, failures, _ = asyncio.run(stage.collect_queries([definition]))
@@ -300,8 +300,8 @@ def _linkedin_page(start: int, count: int) -> list:
 def _linkedin_definition() -> dict:
     return {
         **_definition("linkedin-all", "linkedin"),
-        "page_size": 10,
-        "max_results_per_source": 60,
+        "page_size_by_source": {"linkedin": 10},
+        "max_results_by_source": {"linkedin": 60},
     }
 
 

@@ -22,11 +22,7 @@ def test_title_takes_precedence_over_description() -> None:
         "Our Winter 2026 program has already closed.",
     )
     assert result is not None
-    assert (result.season, result.year, result.source) == (
-        "summer",
-        2027,
-        "regex_title",
-    )
+    assert (result.season, result.year) == ("summer", 2027)
 
 
 def test_does_not_force_ambiguous_or_missing_term() -> None:
@@ -35,22 +31,17 @@ def test_does_not_force_ambiguous_or_missing_term() -> None:
     assert term("Generic Software Intern") is None
 
 
-def test_month_ranges_normalize_to_four_month_work_terms():
-    from ingestion_domain.recruiting_term import normalize_recruiting_term
-
+def test_month_ranges_normalize_to_their_starting_work_term():
     cases = {
-        "May to August 2027": [("summer", 2027)],
-        "January through April 2027": [("winter", 2027)],
-        "September–December 2027": [("fall", 2027)],
-        "January–August 2027": [("winter", 2027), ("summer", 2027)],
-        "January 4 to April 23, 2027": [("winter", 2027)],
-        "September 2027–April 2028": [("fall", 2027), ("winter", 2028)],
+        "May to August 2027": ("summer", 2027),
+        "January through April 2027": ("winter", 2027),
+        "September–December 2027": ("fall", 2027),
+        "January–August 2027": ("winter", 2027),
+        "January 4 to April 23, 2027": ("winter", 2027),
+        "September 2027–April 2028": ("fall", 2027),
     }
     for text, expected in cases.items():
-        result = normalize_recruiting_term(text, None).covered_terms
-        assert [(x.season, x.year) for x in result] == expected
-        assert all(x.evidence in text for x in result)
-    assert term("January–August 2027") == ("winter", 2027)
+        assert term(text) == expected
 
 
 def test_month_only_start_dates_are_extracted():
@@ -74,43 +65,29 @@ def test_dates_for_deadlines_and_graduation_do_not_become_work_terms():
         assert extract_recruiting_term_regex("Engineering Intern", text) is None
 
 
-def test_primary_and_covered_terms_and_duration_are_separate():
-    from ingestion_domain.recruiting_term import normalize_recruiting_term
-
-    result = normalize_recruiting_term("Engineering Intern", "Program Dates: January–August 2027")
-    assert (result.primary_term.season, result.primary_term.year) == ("winter", 2027)
-    assert [(x.season, x.year) for x in result.covered_terms] == [
-        ("winter", 2027),
-        ("summer", 2027),
-    ]
-    result = normalize_recruiting_term("Intern", "Starting January 2027 for 8 months")
-    assert (result.primary_term.season, result.primary_term.year) == ("winter", 2027)
-    assert [(x.season, x.year) for x in result.covered_terms] == [
-        ("winter", 2027),
-        ("summer", 2027),
-    ]
-    single = normalize_recruiting_term("June 2027, 12 weeks").primary_term
-    assert (single.season, single.year) == ("summer", 2027)
+def test_multi_term_periods_and_durations_keep_the_start_term():
+    for title, description, expected in [
+        ("Engineering Intern", "Program Dates: January–August 2027", ("winter", 2027)),
+        ("Intern", "Starting January 2027 for 8 months", ("winter", 2027)),
+        ("June 2027, 12 weeks", None, ("summer", 2027)),
+    ]:
+        result = extract_recruiting_term_regex(title, description)
+        assert (result.season, result.year) == expected
 
 
 def test_abbreviated_full_dates_and_priority_over_title():
-    from ingestion_domain.recruiting_term import normalize_recruiting_term
-
-    result = normalize_recruiting_term(
+    result = extract_recruiting_term_regex(
         "Summer 2027 Intern", "Internship period: Jan 4 – Apr 23, 2027"
     )
-    assert (result.primary_term.season, result.primary_term.year) == ("winter", 2027)
-    assert [(x.season, x.year) for x in result.covered_terms] == [("winter", 2027)]
+    assert (result.season, result.year) == ("winter", 2027)
 
 
 def test_work_date_is_not_confused_with_other_fields():
-    from ingestion_domain.recruiting_term import normalize_recruiting_term
-
-    result = normalize_recruiting_term(
+    result = extract_recruiting_term_regex(
         "Engineering Intern",
         "Apply by September 2026. Start Date: May 2027. Graduate by December 2028.",
     )
-    assert (result.primary_term.season, result.primary_term.year) == ("summer", 2027)
+    assert (result.season, result.year) == ("summer", 2027)
     for text in [
         "Apply by May 2027",
         "Posted on May 2027",
@@ -118,4 +95,4 @@ def test_work_date_is_not_confused_with_other_fields():
         "2027 Internship",
         "Summer Internship",
     ]:
-        assert normalize_recruiting_term("", text).primary_term is None
+        assert extract_recruiting_term_regex("", text) is None

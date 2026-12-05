@@ -5,12 +5,8 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-from ingestion_domain.classification import (
-    JobCategory,
-    classify_job,
-)
 from ingestion_domain.location import Location
 from ingestion_domain.normalization import (
     default_salary_currency,
@@ -39,11 +35,6 @@ class SalaryRange(BaseModel):
     maximum: Decimal | None = None
 
 
-class CompanyProfile(BaseModel):
-    name: str | None = None
-    normalized_name: str = ""
-
-
 class IngestionSource(BaseModel):
     source: str
     source_job_id: str | None = None
@@ -63,13 +54,9 @@ class DedupeKeys(BaseModel):
 
 class CanonicalJobInput(BaseModel):
     title: str
-    title_normalized: str
-    company: CompanyProfile
+    company_name: str | None = None
     location: Location
     work_mode: WorkMode
-    job_category: JobCategory
-    job_subcategories: list[str] = Field(default_factory=list)
-    skill_tags: list[str] = Field(default_factory=list)
     date_posted: date | None = None
     published_sort_at: datetime
     description: str | None = None
@@ -83,13 +70,12 @@ def canonical_job_from_normalized(
     job: NormalizedJob,
     *,
     scraped_at: datetime | None = None,
-    classify: bool = True,
 ) -> CanonicalJobInput:
     """Convert a source-neutral posting into the long-lived business contract.
 
     Provider-structured salary is part of the source contract and is safe to
-    persist immediately. Description-derived salary remains a post-deduplication
-    enrichment concern.
+    persist immediately. Classification, description salary and the recruiting
+    term are derived after deduplication, from the merged row.
     """
 
     seen_at = ensure_utc(scraped_at or datetime.now(UTC))
@@ -109,22 +95,11 @@ def canonical_job_from_normalized(
 
     salary = structured_salary_range(job.salary, country_code=location.country_code)
 
-    classification = (
-        classify_job(title=job.title, description=job.description) if classify else None
-    )
-
     return CanonicalJobInput(
         title=job.title,
-        title_normalized=title_key,
-        company=CompanyProfile(
-            name=job.company_name,
-            normalized_name=company_key,
-        ),
+        company_name=job.company_name,
         location=location,
         work_mode=work_mode,
-        job_category=classification.job_category if classification else JobCategory.OTHER,
-        job_subcategories=classification.job_subcategories if classification else [],
-        skill_tags=classification.skill_tags if classification else [],
         date_posted=job.date_posted,
         published_sort_at=date_sort,
         description=job.description,

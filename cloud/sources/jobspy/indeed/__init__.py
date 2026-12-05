@@ -17,7 +17,6 @@ from cloud.sources.jobspy.shared.model import (
     JobPost,
     Location,
     JobResponse,
-    JobType,
     DescriptionFormat,
 )
 from cloud.sources.jobspy.shared.util import (
@@ -30,17 +29,13 @@ log = create_logger("Indeed")
 
 
 class Indeed(Scraper):
-    def __init__(
-        self, proxies: list[str] | str | None = None, ca_cert: str | None = None, user_agent: str | None = None
-    ):
+    def __init__(self):
         """
         Initializes IndeedScraper with the Indeed API url
         """
-        super().__init__(Site.INDEED, proxies=proxies)
+        super().__init__(Site.INDEED)
 
-        self.session = create_session(
-            proxies=self.proxies, ca_cert=ca_cert
-        )
+        self.session = create_session()
         self.scraper_input = None
         self.jobs_per_page = 100
         self.num_workers = 10
@@ -140,62 +135,17 @@ class Indeed(Scraper):
         return job_list, new_cursor
 
     def _build_filters(self):
-        """
-        Builds the filters dict for job type/is_remote. If hours_old is provided, composite filter for job_type/is_remote is not possible.
-        IndeedApply: filters: { keyword: { field: "indeedApplyScope", keys: ["DESKTOP"] } }
-        """
-        filters_str = ""
-        if self.scraper_input.hours_old:
-            filters_str = """
+        """The posting-age filter, the only Indeed filter the collector uses."""
+        if not self.scraper_input.hours_old:
+            return ""
+        return """
             filters: {{
                 date: {{
                   field: "dateOnIndeed",
                   start: "{start}h"
                 }}
             }}
-            """.format(
-                start=self.scraper_input.hours_old
-            )
-        elif self.scraper_input.easy_apply:
-            filters_str = """
-            filters: {
-                keyword: {
-                  field: "indeedApplyScope",
-                  keys: ["DESKTOP"]
-                }
-            }
-            """
-        elif self.scraper_input.job_type or self.scraper_input.is_remote:
-            job_type_key_mapping = {
-                JobType.FULL_TIME: "CF3CP",
-                JobType.PART_TIME: "75GKK",
-                JobType.CONTRACT: "NJXCK",
-                JobType.INTERNSHIP: "VDTG7",
-            }
-
-            keys = []
-            if self.scraper_input.job_type:
-                key = job_type_key_mapping[self.scraper_input.job_type]
-                keys.append(key)
-
-            if self.scraper_input.is_remote:
-                keys.append("DSQF7")
-
-            if keys:
-                keys_str = '", "'.join(keys)
-                filters_str = f"""
-                filters: {{
-                  composite: {{
-                    filters: [{{
-                      keyword: {{
-                        field: "attributes",
-                        keys: ["{keys_str}"]
-                      }}
-                    }}]
-                  }}
-                }}
-                """
-        return filters_str
+            """.format(start=self.scraper_input.hours_old)
 
     def _process_job(self, job: dict) -> JobPost | None:
         """

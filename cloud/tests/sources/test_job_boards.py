@@ -367,7 +367,7 @@ def test_collector_retries_isolates_failures_and_dedupes():
     assert [j.source_job_id for j in result.jobs] == ["1"]
     assert result.stats["boards_ok"] == 1
     assert result.stats["boards_failed"] == 1
-    assert result.missing_boards == ["ashby:gone"]
+    assert result.stats["boards_missing"] == 1
     assert len(sleeps) == 1  # one backoff for the 429
 
 
@@ -521,7 +521,7 @@ def test_stapply_rows_backfill_other_sources_and_discover_self_polled_boards():
 def test_stapply_query_filters_countries_and_staleness():
     from cloud.sources.job_boards.stapply import stapply_query
 
-    sql, params = stapply_query(Scope(), source="x.parquet")
+    sql, params = stapply_query(source="x.parquet")
     assert "is_stale" in sql and "country_iso IN (?, ?)" in sql
     assert params[:3] == ["x.parquet", "CA", "US"]
 
@@ -551,13 +551,11 @@ def test_catalog_carries_per_source_caps():
             "locations": [{"country_code": "US"}],
             "keyword_groups": [{"domain": "cs", "keywords": ["software engineer intern"]}],
             "defaults": {
-                "max_results_per_source": 40,
                 "max_results_by_source": {"indeed": 1000},
                 "page_size_by_source": {"indeed": 1000},
             },
         }
     )
-    assert plans[0]["max_results_per_source"] == 40
     assert plans[0]["max_results_by_source"] == {"indeed": 1000}
     assert plans[0]["page_size_by_source"] == {"indeed": 1000}
 
@@ -618,7 +616,7 @@ SIMPLIFY_ROWS = [
 def test_simplify_parse_scope_and_discovery():
     from cloud.sources.job_boards.simplify import parse_listings
 
-    listings, boards, stats = parse_listings({"internships": SIMPLIFY_ROWS}, Scope())
+    listings, boards, stats = parse_listings({"internships": SIMPLIFY_ROWS})
     assert [item.listing_id for item in listings] == ["a", "b"]
     assert listings[1].location.city == "Toronto"
     # Inactive postings still reveal a board worth polling.
@@ -634,7 +632,7 @@ def test_simplify_coverage_and_gap_fill():
     )
     from ingestion_domain.normalized_job import NormalizedJob
 
-    listings, _, _ = parse_listings({"internships": SIMPLIFY_ROWS}, Scope())
+    listings, _, _ = parse_listings({"internships": SIMPLIFY_ROWS})
     collected = [
         NormalizedJob(
             source_fingerprint="x",
@@ -662,7 +660,7 @@ def test_simplify_matches_by_company_and_title_when_ids_differ():
     )
     from ingestion_domain.normalized_job import NormalizedJob
 
-    listings, _, _ = parse_listings({"internships": SIMPLIFY_ROWS[1:2]}, Scope())
+    listings, _, _ = parse_listings({"internships": SIMPLIFY_ROWS[1:2]})
     collected = [
         NormalizedJob(
             source_fingerprint="y",

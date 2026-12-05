@@ -28,7 +28,6 @@ from cloud.sources.job_boards.boards import (
     greenhouse_embed_candidates,
     merge_boards,
 )
-from cloud.sources.job_boards.providers import Scope
 from cloud.sources.job_boards.relevance import title_kind
 from ingestion_domain.normalized_job import NormalizedJob, build_source_fingerprint
 
@@ -45,7 +44,6 @@ CS_CATEGORIES = frozenset(
         "quantitative finance",
     }
 )
-PLATFORMS = ("greenhouse", "lever", "ashby", "workday")
 _POSTING_ID = re.compile(
     r"gh_jid=(\d+)|/jobs?/(\d{5,})|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
     r"|_((?:jr|r|req)[-_]?\d{4,}(?:-\d+)?)\b|/(\d{6,})(?:[/?#]|$)",
@@ -59,15 +57,12 @@ _NOISE = re.compile(r"\b(20\d\d|summer|fall|winter|spring|intern(ship)?|co ?op|\
 
 @dataclass
 class SimplifyListing:
-    list_name: str
     listing_id: str
     company: str
     title: str
     url: str
     location: Location  # the first US/Canadian or Remote place
-    kind: str
     date_posted: int | None
-    category: str | None
 
     @property
     def platform(self) -> str:
@@ -105,15 +100,13 @@ def _title_tokens(title: str | None) -> frozenset[str]:
 
 
 def parse_listings(
-    lists: dict[str, list[dict[str, Any]]], scope: Scope
+    lists: dict[str, list[dict[str, Any]]],
 ) -> tuple[list[SimplifyListing], list[Board], Counter[str]]:
     """Active, visible, in-scope listings plus every board their URLs reveal."""
     stats: Counter[str] = Counter()
     listings: list[SimplifyListing] = []
     boards: list[Board] = []
     for list_name, rows in lists.items():
-        if list_name != "internships":
-            continue
         for row in rows:
             stats[f"{list_name}_rows"] += 1
             board = board_from_url(row.get("url"), row.get("company_name"))
@@ -125,11 +118,10 @@ def parse_listings(
             url = str(row.get("url") or "").strip()
             if not title or not url:
                 continue
-            category = row.get("category")
-            kind = title_kind(title, intern_hint=True)
-            if kind is None and str(category or "").casefold() in CS_CATEGORIES:
-                kind = "internship"
-            if kind is None:
+            if (
+                title_kind(title, intern_hint=True) is None
+                and str(row.get("category") or "").casefold() not in CS_CATEGORIES
+            ):
                 stats["out_of_scope_title"] += 1
                 continue
             location = primary_location(
@@ -140,15 +132,12 @@ def parse_listings(
                 continue
             listings.append(
                 SimplifyListing(
-                    list_name=list_name,
                     listing_id=str(row.get("id") or url),
                     company=str(row.get("company_name") or "").strip(),
                     title=title,
                     url=url,
                     location=location,
-                    kind=kind,
                     date_posted=row.get("date_posted"),
-                    category=category,
                 )
             )
             stats["active_in_scope"] += 1
@@ -284,7 +273,6 @@ def gap_fill_jobs(
 
 
 def fetch_simplify(
-    scope: Scope,
     *,
     get_json: Callable[[str], Any] | None = None,
     get_status: Callable[[str], int] | None = None,
@@ -297,7 +285,7 @@ def fetch_simplify(
         get_json = get_json or (lambda url: session.get(url, timeout=60).json())
         get_status = get_status or (lambda url: session.get(url, timeout=20).status_code)
     lists = {name: get_json(url) for name, url in LISTINGS.items()}
-    listings, boards, stats = parse_listings(lists, scope)
+    listings, boards, stats = parse_listings(lists)
     embedded = resolve_greenhouse_embeds(
         (
             (row.get("url") or "", row.get("company_name"))

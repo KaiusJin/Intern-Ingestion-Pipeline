@@ -12,7 +12,7 @@ class Database:
     def __init__(self, settings: Settings) -> None:
         self.pool = AsyncConnectionPool(
             conninfo=settings.database_url,
-            min_size=settings.db_pool_min_size,
+            min_size=min(2, settings.db_pool_max_size),
             max_size=settings.db_pool_max_size,
             open=False,
             timeout=10,

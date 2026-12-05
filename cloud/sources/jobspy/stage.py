@@ -84,8 +84,6 @@ async def collect_queries(
 
     tasks: list[tuple[dict[str, Any], str]] = []
     for definition in definitions:
-        if not definition.get("enabled", True):
-            continue
         for source in definition["sites"]:
             tasks.append((definition, source))
 
@@ -109,20 +107,14 @@ async def collect_queries(
 
             offset = 0
             seen_for_query: set[str] = set()
-            maximum = definition.get("max_results_by_source", {}).get(
-                source, definition.get("max_results_per_source", 50)
-            )
-            page_size = definition.get("page_size_by_source", {}).get(
-                source, definition.get("page_size", 25)
-            )
+            maximum = definition["max_results_by_source"][source]
+            page_size = definition["page_size_by_source"][source]
             query_jobs: list[NormalizedJob] = []
             query_has_failed = False
 
             while offset < maximum:
                 requested = min(page_size, maximum - offset)
                 values = dict(definition["query"])
-                overrides = values.pop("source_overrides", {})
-                values.update(overrides.get(source, {}))
                 if hours_old_override is not None and source in {"indeed", "linkedin"}:
                     values["hours_old"] = hours_old_override
                 if source == "linkedin" and defer_linkedin_descriptions:

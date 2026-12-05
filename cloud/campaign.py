@@ -5,12 +5,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import os
 import time
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from cloud.console import log
@@ -18,7 +16,7 @@ from cloud.ops.monitor import build_source_monitor, source_group
 from cloud.pipeline.ingest import run_ingestion_pipeline
 from cloud.sources.job_boards.details import fetch_descriptions
 from cloud.sources.job_boards.simplify import SimplifyListing, gap_fill_jobs
-from cloud.storage.jobs import DedupeTimings, JobIngestionRepository
+from cloud.storage.jobs import DedupeTimings, JobIngestionRepository, RunStatus
 from ingestion_domain.db import Database
 from ingestion_domain.normalized_job import NormalizedJob
 
@@ -55,7 +53,6 @@ class CampaignResult:
             "recruiting_term_stats": dict(self.recruiting_term_stats),
             "query_stats": dict(self.query_stats),
             "monitor": self.monitor,
-            "failure_count": len(self.failures),
             "failures": list(self.failures),
             "hard_failures": list(self.hard_failures),
         }
@@ -77,13 +74,6 @@ def describe_gap_fill(
         else job
         for job in fill
     ]
-
-
-@dataclass(frozen=True, slots=True)
-class SweepInfo:
-    number: int
-    mode: str
-    hours_old: int | None
 
 
 def simplify_gap_fill(
@@ -115,9 +105,8 @@ def simplify_gap_fill(
 async def persist_collection(
     database: Database,
     *,
-    config_path: Path,
-    plan_count: int,
-    sweep: SweepInfo,
+    campaign: str,
+    sweep_number: int,
     normalized_jobs: list[NormalizedJob],
     failures: list[str],
     query_stats: dict[str, int],
@@ -129,22 +118,11 @@ async def persist_collection(
     """Persist, dedupe and enrich collected records, then build the campaign result."""
     hard_failures = list(hard_failures or [])
     repository: JobIngestionRepository | None = None
-    run_record = None
+    run_id = None
     counts: Counter[str] = Counter()
-    sweep_number, sweep_mode, hours_old = sweep.number, sweep.mode, sweep.hours_old
     try:
         repository = JobIngestionRepository(database.pool)
-        sources = sorted({job.source for job in normalized_jobs})
-        run_record = await repository.start_run(
-            sources=sources,
-            query={
-                "campaign": config_path.name,
-                "plan_count": plan_count,
-                "sweep_number": sweep_number,
-                "sweep_mode": sweep_mode,
-                "recent_hours": hours_old,
-            },
-        )
+        run_id = await repository.start_run(campaign=campaign, sweep_number=sweep_number)
         scraped_at = datetime.now(UTC)
         timings = DedupeTimings()
         dedupe_seconds: dict[str, float] = {}
@@ -162,7 +140,6 @@ async def persist_collection(
         persistence_started = time.monotonic()
         pipeline = await run_ingestion_pipeline(
             pool=database.pool,
-            run_id=run_record.internal_id,
             jobs=normalized_jobs,
             scraped_at=scraped_at,
             batch_size=batch_size,
@@ -175,24 +152,25 @@ async def persist_collection(
         salary = pipeline.salary
         log(
             f"Salary stages complete: source={salary.structured}, "
-            f"regex={salary.regex}, not_found={salary.not_found}, failed={salary.failed}"
+            f"regex={salary.regex}, not_found={salary.not_found}"
         )
 
         term = pipeline.recruiting_term
         log(
-            f"Recruiting term stages complete: regex={term.regex}, "
-            f"not_found={term.not_found}, failed={term.failed}"
+            f"Recruiting term stages complete: regex={term.regex}, not_found={term.not_found}"
         )
 
-        await repository.finish_run(
-            run_record.internal_id,
-            failed_count=len(failures),
-            error_summary="\n".join(failures)[:2000] or None,
-            partial=bool(failures),
-        )
         duration = time.monotonic() - start_time
         result_status = (
             "failed" if failures and not normalized_jobs else "partial" if failures else "success"
+        )
+        await repository.finish_run(
+            run_id,
+            status={
+                "failed": RunStatus.FAILED,
+                "partial": RunStatus.PARTIAL,
+                "success": RunStatus.COMPLETE,
+            }[result_status],
         )
         result = CampaignResult(
             completed_at=datetime.now(UTC),
@@ -210,12 +188,10 @@ async def persist_collection(
                 "structured": salary.structured,
                 "regex": salary.regex,
                 "not_found": salary.not_found,
-                "failed": salary.failed,
             },
             recruiting_term_stats={
                 "regex": term.regex,
                 "not_found": term.not_found,
-                "failed": term.failed,
             },
             query_stats=query_stats,
             failures=tuple(failures),
@@ -233,18 +209,13 @@ async def persist_collection(
                 },
             },
         )
-        summary_path = Path(os.getenv("WCFI_LOG_DIR", "logs")) / "campaign_summary_latest.json"
-        summary_path.parent.mkdir(parents=True, exist_ok=True)
-        summary_path.write_text(json.dumps(result.payload(), indent=2), encoding="utf-8")
-        log(f"Collection campaign finished in {duration:.1f}s. Summary written to {summary_path}")
+        log(f"Collection campaign finished in {duration:.1f}s")
         return result
     except Exception as error:
-        if repository is not None and run_record is not None:
+        if repository is not None and run_id is not None:
+            # Batches already committed count as a finished (partial) sweep.
             await repository.finish_run(
-                run_record.internal_id,
-                failed_count=max(1, len(failures)),
-                error_summary=str(error)[:2000],
-                partial=bool(counts),
+                run_id, status=RunStatus.PARTIAL if counts else RunStatus.FAILED
             )
         log(f"Campaign encountered fatal error: {error}", level="ERROR")
         raise

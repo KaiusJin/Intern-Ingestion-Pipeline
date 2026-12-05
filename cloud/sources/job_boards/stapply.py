@@ -26,7 +26,6 @@ from cloud.sources.job_boards.boards import (
     merge_boards,
 )
 from cloud.sources.job_boards.providers import (
-    Scope,
     _date,
     html_to_markdown,
     scoped_location,
@@ -74,7 +73,7 @@ class StapplyCollection:
     stats: Counter[str] = field(default_factory=Counter)
 
 
-def stapply_query(scope: Scope, source: str = STAPPLY_PARQUET) -> tuple[str, list[Any]]:
+def stapply_query(source: str = STAPPLY_PARQUET) -> tuple[str, list[Any]]:
     countries = sorted(SCOPE_COUNTRIES)
     placeholders = ", ".join("?" for _ in countries)
     sql = (
@@ -85,13 +84,13 @@ def stapply_query(scope: Scope, source: str = STAPPLY_PARQUET) -> tuple[str, lis
     return sql, [source, *countries, _INTERN_SQL]
 
 
-def fetch_stapply_rows(scope: Scope, source: str = STAPPLY_PARQUET) -> list[dict[str, Any]]:
+def fetch_stapply_rows(source: str = STAPPLY_PARQUET) -> list[dict[str, Any]]:
     import duckdb  # cloud-only dependency; imported lazily
 
     connection = duckdb.connect()
     try:
         connection.execute("INSTALL httpfs; LOAD httpfs;")
-        sql, params = stapply_query(scope, source)
+        sql, params = stapply_query(source)
         cursor = connection.execute(sql, params)
         names = [column[0] for column in cursor.description]
         return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
@@ -167,8 +166,7 @@ def rows_to_jobs(rows: Iterable[dict[str, Any]]) -> StapplyCollection:
 
 
 def collect_stapply_jobs(
-    scope: Scope,
     *,
-    fetch_rows: Callable[[Scope], list[dict[str, Any]]] = fetch_stapply_rows,
+    fetch_rows: Callable[[], list[dict[str, Any]]] = fetch_stapply_rows,
 ) -> StapplyCollection:
-    return rows_to_jobs(fetch_rows(scope))
+    return rows_to_jobs(fetch_rows())

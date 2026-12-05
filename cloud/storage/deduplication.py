@@ -12,14 +12,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
 from difflib import SequenceMatcher
-from enum import StrEnum
 
 from ingestion_domain.jobs import CanonicalJobInput
-
-
-class DedupeAction(StrEnum):
-    MERGE = "merge"
-    CREATE = "create"
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,34 +29,25 @@ class CandidateJob:
     direct_url_hashes: frozenset[str]
 
 
-@dataclass(frozen=True, slots=True)
-class DedupeDecision:
-    action: DedupeAction
-    candidate_job_id: int | None
-    score: float
-    evidence: dict[str, float | bool | int | None]
-
-
 def choose_duplicate(
     incoming: CanonicalJobInput,
     candidates: Iterable[CandidateJob],
-) -> DedupeDecision:
-    decisions = [score_candidate(incoming, candidate) for candidate in candidates]
-    if not decisions:
-        return DedupeDecision(DedupeAction.CREATE, None, 0.0, {})
+) -> int | None:
+    """The job to merge into: the best-scored candidate that meets a merge rule.
 
-    best = max(decisions, key=lambda item: item.score)
-    if best.action is DedupeAction.MERGE:
-        return best
-    return DedupeDecision(
-        DedupeAction.CREATE,
-        best.candidate_job_id,
-        best.score,
-        best.evidence,
-    )
+    A higher-scoring candidate that meets no rule never hides one that does.
+    """
+    matches = [
+        (score, candidate.job_id)
+        for candidate in candidates
+        for merge, score in [score_candidate(incoming, candidate)]
+        if merge
+    ]
+    return max(matches, key=lambda item: item[0])[1] if matches else None
 
 
-def score_candidate(incoming: CanonicalJobInput, candidate: CandidateJob) -> DedupeDecision:
+def score_candidate(incoming: CanonicalJobInput, candidate: CandidateJob) -> tuple[bool, float]:
+    """(meets a merge rule, weighted similarity used to rank merge candidates)."""
     direct_exact = bool(
         incoming.dedupe.direct_url_hash
         and incoming.dedupe.direct_url_hash in candidate.direct_url_hashes
@@ -108,33 +93,13 @@ def score_candidate(incoming: CanonicalJobInput, candidate: CandidateJob) -> Ded
         and days_apart is not None
         and days_apart <= 3
     )
-    if (
+    merge = (
         direct_identity
         or exact_description_identity
         or strong_content_identity
         or exact_listing_identity
-    ):
-        action = DedupeAction.MERGE
-    else:
-        action = DedupeAction.CREATE
-
-    return DedupeDecision(
-        action=action,
-        candidate_job_id=candidate.job_id,
-        score=round(score, 4),
-        evidence={
-            "direct_url_exact": direct_exact,
-            "direct_url_identity": direct_identity,
-            "company_exact": company_exact,
-            "title_similarity": round(title_similarity, 4),
-            "location_similarity": round(location_similarity, 4),
-            "date_similarity": round(date_similarity, 4),
-            "days_apart": days_apart,
-            "description_exact": description_exact,
-            "description_similarity": round(description_similarity, 4),
-            "algorithm_version": 2,
-        },
     )
+    return merge, score
 
 
 def ratio(left: str, right: str) -> float:

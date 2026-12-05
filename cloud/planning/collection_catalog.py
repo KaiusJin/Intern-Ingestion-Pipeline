@@ -12,15 +12,12 @@ COUNTRY_INDEED_NAMES = {"CA": "Canada", "US": "USA"}
 
 
 def expand_collection_catalog(raw: Any) -> list[dict[str, Any]]:
-    if isinstance(raw, list):
-        return raw
     if not isinstance(raw, dict) or "keyword_groups" not in raw:
-        raise ValueError("collection config must be a plan list or keyword catalog")
+        raise ValueError("collection config must be a keyword catalog")
 
     defaults = raw.get("defaults", {})
     sites = raw.get("sites", ["indeed", "linkedin"])
     locations = raw.get("locations", [])
-    source_overrides = raw.get("source_overrides", {})
     unsupported = sorted(set(sites) - {"indeed", "linkedin"})
     if unsupported:
         raise ValueError(f"Unsupported collection sources: {', '.join(unsupported)}")
@@ -35,7 +32,6 @@ def expand_collection_catalog(raw: Any) -> list[dict[str, Any]]:
                 plans.append(
                     {
                         "name": f"{country_code.lower()}-{_slug(domain)}-{_slug(keyword)}",
-                        "enabled": True,
                         "country_code": country_code,
                         "sites": sites,
                         "query": {
@@ -48,19 +44,12 @@ def expand_collection_catalog(raw: Any) -> list[dict[str, Any]]:
                             "linkedin_fetch_description": defaults.get(
                                 "linkedin_fetch_description", True
                             ),
-                            # WeCanFindIntern preserves the provider interval and performs
-                            # its own validated annualization after deduplication.
-                            "enforce_annual_salary": False,
                             "verbose": defaults.get("verbose", 1),
-                            "source_overrides": source_overrides,
                         },
-                        "page_size": defaults.get("page_size", 25),
-                        "max_results_per_source": defaults.get("max_results_per_source", 40),
-                        # Per-source overrides: Indeed has no practical rate limit and
-                        # pages with a cursor, so it is read to the end in one call.
-                        "page_size_by_source": dict(defaults.get("page_size_by_source", {})),
-                        "max_results_by_source": dict(defaults.get("max_results_by_source", {})),
-                        "max_attempts": defaults.get("max_attempts", 3),
+                        # Per source: Indeed has no practical rate limit and pages
+                        # with a cursor, so it is read to the end in one call.
+                        "page_size_by_source": dict(defaults["page_size_by_source"]),
+                        "max_results_by_source": dict(defaults["max_results_by_source"]),
                     }
                 )
     return plans

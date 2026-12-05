@@ -2,8 +2,9 @@
 
 GitHub Actions runs each step as its own job (see ``.github/workflows/cloud-jobs.yml``):
 
-- ``plan``      reads the database once: sweep window and the LinkedIn IDs seen in
-               the last 24 h (shards discard them); emits the LinkedIn matrix.
+- ``plan``      reads the database once: sweep window and the LinkedIn and Greenhouse
+               IDs already stored with a JD (shards skip them); emits the
+               LinkedIn matrix.
 - ``discover``  merges the board registry with SimplifyJobs and Stapply and keeps the
                Stapply jobs.
 - ``collect``   one shard: ``indeed``, ``linkedin`` (one search term in one country)
@@ -122,7 +123,7 @@ def linkedin_shards(definitions: list[dict[str, Any]]) -> list[dict[str, str]]:
     """One LinkedIn shard per search term and country."""
     shards: dict[str, dict[str, str]] = {}
     for definition in definitions:
-        if definition.get("enabled", True) and "linkedin" in definition["sites"]:
+        if "linkedin" in definition["sites"]:
             query = definition["query"]
             shards.setdefault(
                 linkedin_shard_key(definition),
@@ -136,10 +137,8 @@ def linkedin_shards(definitions: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 def plan(out: Path, config_path: Path = DEFAULT_PLAN_PATH) -> dict[str, Any]:
     definitions, defaults = _load_config(config_path)
-    recent_hours = int(os.getenv("WCFI_COLLECTION_RECENT_HOURS", defaults.get("recent_hours", 48)))
-    full_every = int(
-        os.getenv("WCFI_COLLECTION_FULL_SWEEP_EVERY", defaults.get("full_sweep_every", 30))
-    )
+    recent_hours = int(defaults.get("recent_hours", 48))
+    full_every = int(defaults.get("full_sweep_every", 30))
     completed, seen_linkedin, seen_greenhouse = 0, [], []
     url = os.getenv("DATABASE_URL")
     if url:
@@ -189,7 +188,6 @@ def plan(out: Path, config_path: Path = DEFAULT_PLAN_PATH) -> dict[str, Any]:
         "sweep_number": int(completed) + 1,
         "sweep_mode": "full" if hours_old is None else f"recent-{hours_old}h",
         "hours_old": hours_old,
-        "plan_count": len(definitions),
         "linkedin": linkedin_shards(definitions),
         "seen_linkedin": seen_linkedin,
         "seen_greenhouse": seen_greenhouse,
@@ -221,18 +219,14 @@ def _listing_from_dict(data: dict[str, Any]) -> SimplifyListing:
 def discover(out: Path, config_path: Path = DEFAULT_PLAN_PATH) -> dict[str, Any]:
     _, defaults = _load_config(config_path)
     settings = job_board_settings(defaults)
-    scope = Scope()
     started = time.monotonic()
-    if settings["enabled"]:
-        found = asyncio.run(discover_boards(config_path, settings, scope))
-        boards, stapply_jobs, listings, stats = (
-            found.boards,
-            found.stapply_jobs,
-            found.simplify_listings,
-            found.stats,
-        )
-    else:
-        boards, stapply_jobs, listings, stats = [], [], [], {}
+    found = asyncio.run(discover_boards(config_path, settings))
+    boards, stapply_jobs, listings, stats = (
+        found.boards,
+        found.stapply_jobs,
+        found.simplify_listings,
+        found.stats,
+    )
     out.mkdir(parents=True, exist_ok=True)
     save_boards(out / "boards.json", boards, note="Boards for this run (registry + discovery).")
     write_jobs(out / "stapply.jsonl.gz", stapply_jobs)
@@ -252,7 +246,7 @@ def discover(out: Path, config_path: Path = DEFAULT_PLAN_PATH) -> dict[str, Any]
 def _definitions_for(definitions: list[dict[str, Any]], source: str, shard: str | None):
     selected = []
     for definition in definitions:
-        if not definition.get("enabled", True) or source not in definition["sites"]:
+        if source not in definition["sites"]:
             continue
         if shard is not None and linkedin_shard_key(definition) != shard:
             continue
@@ -560,7 +554,14 @@ def assemble_publish_inputs(root: Path) -> PublishInputs:
     summary = read_json(merged_path)
     jobs = read_jobs(merged_path.with_name("merged.jsonl.gz"))
     failures = list(summary.get("failures") or [])
-    query_stats = dict(summary.get("query_stats") or {})
+    plan_data = summary["plan"]
+    # Shown on the ops page next to the run's status.
+    query_stats = {
+        **(summary.get("query_stats") or {}),
+        "sweep_number": plan_data["sweep_number"],
+        "full_sweep": int(plan_data["hours_old"] is None),
+        "recent_hours": plan_data["hours_old"] or 0,
+    }
     shards = dict(summary.get("shards") or {})
     gapfill_path = next(root.rglob("gapfill.json"), None)
     if gapfill_path is not None:
@@ -606,7 +607,7 @@ def assemble_publish_inputs(root: Path) -> PublishInputs:
 
 async def run_from_artifacts(root: Path, batch_size: int, config_path: Path = DEFAULT_PLAN_PATH):
     """``publish`` job: dedupe + persist → archive → feed → ops report (see cloud.run)."""
-    from cloud.campaign import SweepInfo, persist_collection
+    from cloud.campaign import persist_collection
     from ingestion_domain.config import Settings
     from ingestion_domain.db import Database
 
@@ -619,14 +620,10 @@ async def run_from_artifacts(root: Path, batch_size: int, config_path: Path = DE
     database = Database(Settings.from_env())
     await database.open()
     try:
-        plan_data = inputs.plan
         return await persist_collection(
             database,
-            config_path=config_path,
-            plan_count=plan_data.get("plan_count", 0),
-            sweep=SweepInfo(
-                plan_data["sweep_number"], plan_data["sweep_mode"], plan_data["hours_old"]
-            ),
+            campaign=config_path.name,
+            sweep_number=inputs.plan["sweep_number"],
             normalized_jobs=inputs.jobs,
             failures=inputs.failures,
             hard_failures=inputs.hard_failures,

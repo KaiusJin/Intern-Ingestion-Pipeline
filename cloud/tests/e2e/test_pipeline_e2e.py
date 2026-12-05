@@ -41,6 +41,8 @@ def test_full_artifact_pipeline_e2e(tmp_path: Path) -> None:
         plan_dir / "plan.json",
         {
             "created_at": "2026-10-02T00:00:00Z",
+            "sweep_number": 1,
+            "hours_old": None,
             "linkedin": [{"shard": "0", "queries": []}],
             "seen_greenhouse": ["gh-old"],
             "seen_linkedin": [],
@@ -54,25 +56,19 @@ def test_full_artifact_pipeline_e2e(tmp_path: Path) -> None:
     uncovered_url = "https://careers.betalabs.test/jobs/ml-intern"
     listings = [
         SimplifyListing(
-            list_name="summer2026",
             listing_id="simp-1",
             title="Software Engineer Intern",
             company="Acme Corp",
             url=covered_url,
             location=parse_location("Toronto, ON, Canada"),
-            kind="internship",
-            category="Software Engineering",
             date_posted=1790899200,
         ),
         SimplifyListing(
-            list_name="summer2026",
             listing_id="simp-2",
             title="Machine Learning Intern - Summer 2027",
             company="Beta Labs",
             url=uncovered_url,
             location=parse_location("Waterloo, ON, Canada"),
-            kind="internship",
-            category="Data Science, AI & Machine Learning",
             date_posted=1790899200,
         ),
     ]
@@ -214,7 +210,6 @@ def test_full_artifact_pipeline_e2e(tmp_path: Path) -> None:
     report = asyncio.run(
         run_ingestion_pipeline(
             pool=db,
-            run_id=1,
             jobs=inputs.jobs,
             scraped_at=datetime(2026, 10, 2, tzinfo=UTC),
             batch_size=50,

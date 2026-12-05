@@ -28,7 +28,7 @@ def _one(db: Any, sql: str, params: tuple = ()) -> Any:
 
 def collect_db_stats(db: Any, since: Any) -> dict[str, Any]:
     """Totals, this round's writes (rows touched since ``since``) and live breakdowns."""
-    total, multi_source = _one(
+    live, multi_source = _one(
         db,
         """
         SELECT count(*), count(*) FILTER (WHERE j.source_count > 1)
@@ -119,8 +119,7 @@ def collect_db_stats(db: Any, since: Any) -> dict[str, Any]:
         "since": str(since),
         "database_bytes": database_bytes,
         "table_bytes": sizes,
-        "jobs_total": int(total),
-        "jobs_live": int(total),
+        "jobs_live": int(live),
         "jobs_multi_source": int(multi_source),
         "jobs_new_this_run": int(new_jobs),
         "jobs_updated_this_run": int(updated_jobs),

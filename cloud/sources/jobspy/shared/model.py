@@ -7,56 +7,6 @@ from enum import Enum
 from pydantic import BaseModel
 
 
-class JobType(Enum):
-    FULL_TIME = (
-        "fulltime",
-        "períodointegral",
-        "estágio/trainee",
-        "cunormăîntreagă",
-        "tiempocompleto",
-        "vollzeit",
-        "voltijds",
-        "tempointegral",
-        "全职",
-        "plnýúvazek",
-        "fuldtid",
-        "دوامكامل",
-        "kokopäivätyö",
-        "tempsplein",
-        "vollzeit",
-        "πλήρηςαπασχόληση",
-        "teljesmunkaidő",
-        "tempopieno",
-        "tempsplein",
-        "heltid",
-        "jornadacompleta",
-        "pełnyetat",
-        "정규직",
-        "100%",
-        "全職",
-        "งานประจำ",
-        "tamzamanlı",
-        "повназайнятість",
-        "toànthờigian",
-    )
-    PART_TIME = ("parttime", "teilzeit", "částečnýúvazek", "deltid")
-    CONTRACT = ("contract", "contractor")
-    TEMPORARY = ("temporary",)
-    INTERNSHIP = (
-        "internship",
-        "prácticas",
-        "ojt(onthejobtraining)",
-        "praktikum",
-        "praktik",
-    )
-
-    PER_DIEM = ("perdiem",)
-    NIGHTS = ("nights",)
-    OTHER = ("other",)
-    SUMMER = ("summer",)
-    VOLUNTEER = ("volunteer",)
-
-
 class Country(Enum):
     """Indeed country names, subdomains, and API country codes."""
 
@@ -158,12 +108,8 @@ class ScraperInput(BaseModel):
     location: str | None = None
     country: Country | None = Country.USA
     distance: int | None = None
-    is_remote: bool = False
-    job_type: JobType | None = None
-    easy_apply: bool | None = None
     offset: int = 0
     linkedin_fetch_description: bool = False
-    linkedin_company_ids: list[int] | None = None
     description_format: DescriptionFormat | None = DescriptionFormat.MARKDOWN
 
     results_wanted: int = 15
@@ -171,13 +117,8 @@ class ScraperInput(BaseModel):
 
 
 class Scraper(ABC):
-    def __init__(
-        self, site: Site, proxies: list[str] | None = None, ca_cert: str | None = None, user_agent: str | None = None
-    ):
+    def __init__(self, site: Site):
         self.site = site
-        self.proxies = proxies
-        self.ca_cert = ca_cert
-        self.user_agent = user_agent
 
     @abstractmethod
     def scrape(self, scraper_input: ScraperInput) -> JobResponse: ...

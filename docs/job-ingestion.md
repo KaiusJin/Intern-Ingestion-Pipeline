@@ -11,7 +11,6 @@ The ingestion module turns source-specific JobSpy results into stable internal r
 | Query contract | `cloud/sources/jobspy/adapter.py` | Validates the arguments passed to JobSpy |
 | JobSpy boundary | `cloud/sources/jobspy/adapter.py` | Calls vendored JobSpy and normalizes rows |
 | Collection catalog | `cloud/planning/collection_catalog.py` | Expands JSON plans into executable definitions |
-| Detail cache | `cloud/storage/collection_cache.py` | Reads durable campaign counts and reusable LinkedIn detail payloads |
 | Sweep cadence | `cloud/planning/sweep.py` | Chooses a full sweep or a rolling `hours_old` window |
 | JobSpy stage | `cloud/sources/jobspy/stage.py` | Runs every Indeed/LinkedIn query with retries and source circuits, then hydrates LinkedIn details |
 | Job-board stage | `cloud/sources/job_boards/stage.py` | Loads SimplifyJobs and Stapply, then polls every board |
@@ -28,9 +27,7 @@ integrated source with the cloud dependency list in `cloud/requirements.txt`.
 
 ## Input contract
 
-`JobSpyQuery` contains the source list, search term, location, distance, remote/job-type/easy-apply filters, result count, Indeed country, proxies, certificate path, description format, LinkedIn description flag, offset, age filter, annual salary flag, verbosity, and user agent.
-
-The source restrictions enforced by JobSpy remain relevant at the caller boundary. In particular, Indeed does not allow `hours_old`, `job_type + is_remote`, and `easy_apply` to be combined as arbitrary independent filters; LinkedIn does not allow `hours_old` and `easy_apply` together. The campaign uses `source_overrides` when a source requires a different query shape.
+`JobSpyQuery` contains the source list, search term, location, distance, result count, Indeed country, description format, LinkedIn description flag, offset, age filter (`hours_old`) and verbosity. Every source gets the same query shape; the age filter is the only search filter either board receives.
 
 ## Processing a query
 
@@ -43,9 +40,9 @@ The source restrictions enforced by JobSpy remain relevant at the caller boundar
 5. Converts rows to JSON-safe dictionaries.
 6. Converts each row into `NormalizedJob`.
 
-JobSpy returns a pandas DataFrame. A no-result response can have zero rows and zero columns; stabilization converts it into zero rows with the full stable column contract. Flattened source fields such as `job_type`, `emails`, and source skill lists remain source-bound strings until the project normalizer splits and cleans them.
+JobSpy returns a pandas DataFrame. A no-result response can have zero rows and zero columns; stabilization converts it into zero rows with the full stable column contract. Columns outside that set are dropped.
 
-`NormalizedJob` preserves both normalized values and `raw`. The normalized fields include source fingerprint, source job id, source/direct URLs, title, company, location text, posted date, employment types, remote flag, job function, description, source contact emails, salary, company details, source skills, vacancy count, work-from-home type, and the source's own work mode.
+`NormalizedJob` holds the source fingerprint, source job id, source/direct URLs, title, company, location, posted date, description, salary, the source's own work mode, and `raw`.
 
 The raw row is retained for diagnostics and reprocessing. It is not the public API payload.
 
@@ -92,7 +89,7 @@ Workday notes:
   SimplifyJobs and Stapply (below) to it. `discover_boards.py` refreshes
   the fallback by hand and never removes rows, so a company can also be added
   by hand.
-- **SimplifyJobs** (`ats/simplify.py`). Each run downloads the community
+- **SimplifyJobs** (`job_boards/simplify.py`). Each run downloads the community
   `listings.json` of the SimplifyJobs internship and new-grad repositories, a
   few seconds of work. It is used three ways:
   1. **Discovery.** Board URLs on the four polled platforms are added to the
@@ -119,8 +116,7 @@ Workday notes:
      "Run monitor").
 
   If the lists cannot be downloaded, the step is skipped with a warning.
-  `WCFI_SIMPLIFY_ENABLED=0` or `defaults.ats.simplify_enabled` turns it off.
-- **Stapply backfill.** `ats/stapply.py` reads the open
+- **Stapply backfill.** `job_boards/stapply.py` reads the open
   [Stapply dataset](https://github.com/kalil0321/ats-scrapers) (MIT, refreshed
   about daily). It holds about 90 ATS platforms and company career APIs,
   including iCIMS, Oracle, UKG, SmartRecruiters, Phenom, SuccessFactors,
@@ -133,14 +129,12 @@ Workday notes:
     collector polls those platforms itself. Their URLs are used only to add
     boards to this run.
   - If the dataset cannot be read, the backfill is skipped with a warning and
-    the campaign continues. `WCFI_STAPPLY_ENABLED=0` or
-    `defaults.ats.stapply_enabled` turns it off.
-- **Scope.** `ats/relevance.py` keeps a posting only if:
+    the campaign continues.
+- **Scope.** `job_boards/relevance.py` keeps a posting only if:
   - its title has a computer-science signal and no excluded signal (mechanical,
     hardware/FPGA, marketing, sales, MBA, and so on);
   - its title, or the provider's employment type, marks it as an internship or
-    co-op. New-grad titles are also kept when `defaults.ats.include_new_grad` is
-    true; it is false by default;
+    co-op;
   - one of its locations is in the US or Canada.
 - **Locations.** Providers hand their structured fields and location text to
   `cloud.location` (`resolve_location`, `parse_places`, `primary_location`).
@@ -156,8 +150,7 @@ Workday notes:
 - **Rate limits.** A 429 pauses only the worker for that host. It cools down
   for 30/60/120/300 s (or longer if `Retry-After` asks for it) and then retries
   the same request. A 429 never fails a board. If the cooldown would pass the
-  stage deadline, the board is counted as `skipped_deadline`. A board that was
-  part-way through when the deadline arrived is counted as `truncated`.
+  stage deadline, the board is counted as `skipped_deadline`.
 - **Other failures.** A board that returns 404, 410 or 422 is counted as
   `missing`; Workday returns 422 for a removed site. 5xx responses and
   connection errors are retried after 2, 5 and 15 s; after that the board is
@@ -165,16 +158,15 @@ Workday notes:
   partial. The board is polled again on the next run, and its jobs stay live
   until the normal 14-day expiry.
 - **Configuration.** The `defaults.ats` block in `collection_plans.json` holds
-  `enabled`, `boards_path`, `concurrency`, `include_new_grad` and
-  `budget_seconds`. Setting `WCFI_ATS_ENABLED=0` turns the stage off.
+  `boards_path`, `concurrency`, `boards_budget_seconds` and
+  `simplify_detail_budget_seconds`.
 - **Run statistics.** The stage runs after LinkedIn detail hydration and before
   persistence. Its counters are added to `query_stats` with `ats_` and
   `stapply_` prefixes.
 
 ## Run monitor
 
-`CampaignResult.monitor`, also written to `campaign_summary_latest.json`,
-holds operator statistics computed before SimplifyJobs gap filling:
+`CampaignResult.monitor` holds operator statistics computed before SimplifyJobs gap filling:
 - `sources`: jobs per collector (`indeed`, `linkedin`, `ats_greenhouse`,
   `ats_lever`, `ats_ashby`, `ats_workday`, `stapply`), each with its own
   SimplifyJobs recall, plus `final_jobs` after gap filling, including
@@ -190,16 +182,16 @@ holds operator statistics computed before SimplifyJobs gap filling:
 
 ## Per-source result caps
 
-`defaults.max_results_by_source` and `defaults.page_size_by_source` override
-`max_results_per_source` and `page_size` for one provider. Indeed is set to
-1000 and 1000:
+`defaults.max_results_by_source` and `defaults.page_size_by_source` set the
+result cap and page size of each provider; both name every source. Indeed is
+set to 1000 and 1000:
 - One JobSpy call follows Indeed's GraphQL cursor to the end of the result set,
   about 750 results for a broad US query. Fetching it in 25-result chunks would
   restart from page 1 for every chunk.
 - The Indeed scraper stops when the cursor runs out, instead of
   starting over from the first page.
 
-LinkedIn keeps the 40-result cap because of its rate limits.
+LinkedIn is capped at 60 results in pages of 10 because of its rate limits.
 
 ## Campaign lifecycle
 
@@ -224,32 +216,24 @@ flowchart TD
 ```
 
 The default catalog covers CA and US, the configured software/data/AI internship
-and co-op keyword groups, and the enabled Indeed and LinkedIn sources. Sweep
-scheduling is durable in `ingestion_runs`: the first campaign is full, campaigns
-2-10 request only postings from the previous 48 hours, and campaign 11 is full
-again. `recent_hours` and `full_sweep_every` are configurable; process restarts
+and co-op keyword groups, and the Indeed and LinkedIn sources. Sweep
+scheduling is durable in `ingestion_runs`: the first campaign is full, the next
+ones request only postings from the previous `recent_hours` (48), and every
+`full_sweep_every`-th (30th) campaign is full again. `recent_hours` and `full_sweep_every` are configurable; process restarts
 do not reset the sequence.
 
-Each enabled catalog definition is executed once per source. A query is paged until the configured maximum result count is reached, JobSpy returns no jobs, no new fingerprints are found, or the query reaches terminal retry failure.
+Each catalog definition is executed once per source. A query is paged until the configured maximum result count is reached, JobSpy returns no jobs, no new fingerprints are found, or the query reaches terminal retry failure.
 
 Within one query, `seen_for_query` prevents repeated pages from re-adding a source record. Across concurrent queries, records are keyed by fingerprint; if the same fingerprint appears more than once, the copy with salary data and then the longer description wins.
 
-LinkedIn keyword queries collect list cards without descriptions. After
-cross-query fingerprint deduplication, the campaign loads the latest stored
-detail payload by source fingerprint. Reuse requires all of the following:
-
-- `details_fetched_at` falls inside `WCFI_LINKEDIN_DETAIL_TTL_SECONDS`;
-- the current card's title, company, and location agree with corresponding
-  nonempty cached fields;
-- the cached payload contains a description.
-
-Each missing or stale LinkedIn source ID is fetched once with a dedicated
-semaphore controlled by `WCFI_LINKEDIN_DETAIL_CONCURRENCY`. Current list-card
-metadata remains authoritative while detail-only fields are overlaid. A failed
-fresh fetch uses the stored stale detail payload when available. The campaign
-records `linkedin_detail_cache_hits`, `linkedin_detail_fetched`,
-`linkedin_detail_failed`, and `linkedin_detail_stale_fallbacks`. A list-card
-observation never advances detail freshness.
+LinkedIn keyword queries collect list cards without descriptions. The plan
+step lists every LinkedIn fingerprint the database already holds with a JD;
+a shard discards those cards outright (by ID only; content changes are
+ignored). After cross-query fingerprint deduplication, each remaining LinkedIn
+ID is fetched once, `defaults.linkedin_detail_concurrency` at a time. Current
+list-card metadata remains authoritative while detail-only fields are overlaid.
+The stage records `linkedin_detail_fetched`, `linkedin_detail_failed`,
+`linkedin_detail_unfinished` and `linkedin_detail_rate_limit_waits`.
 
 ## Retry, isolation, and scope filtering
 
@@ -287,20 +271,17 @@ so queued LinkedIn work cannot occupy all slots while Indeed is collecting.
 - does not disable the LinkedIn source, so later queries are not skipped.
 
 Detail hydration does the same for each ID. Only a deadline stops the waiting:
-- `linkedin_shard_budget_seconds` (default 45 min) bounds a parallel shard:
-  list pages may use 60% of it and details the rest;
-- `linkedin_budget_seconds` and `linkedin_detail_budget_seconds` bound
-  single-process runs.
+- `linkedin_shard_budget_seconds` (default 45 min) bounds a shard: list pages
+  may use 60% of it and details the rest;
+- `linkedin_details_budget_seconds` bounds the `linkedin-details` retry job.
 
 A query still throttled at the deadline is recorded as `unfinished`. It keeps
 the pages already collected, and it counts as a soft failure:
 - `linkedin_unfinished` and `linkedin_rate_limit_waits` in the query stats;
 - `linkedin_detail_unfinished` and `linkedin_detail_rate_limit_waits` for
-  details;
-- unfinished details fall back to a stale cached description when one exists.
+  details; the `linkedin-details` job retries the JDs still missing.
 
-Other sources continue. Controller state is local to the Python process;
-successful-query checkpoints remain durable separately.
+Other sources continue. Controller state is local to the Python process.
 
 Indeed returns structured city, state and country codes; they reach
 `cloud.location.resolve_location` unparsed (`location_city`, `location_state`,
@@ -319,32 +300,24 @@ other queries. The database phase begins only after all network tasks finish;
 therefore a slow source cannot interleave half-collected source data with an
 already-running dedupe batch.
 
-Page offsets and `seen_for_query` are process-local. The campaign deliberately
-does not persist a per-page checkpoint. If the process stops, rerun the full
-campaign: already committed batches are safe because source fingerprints and
-database unique constraints make them unchanged/idempotent, while changed raw
-payloads are recorded by hash. This is a restart-from-source strategy, not a
-claim of resumable page-level crawling.
-
-The cloud runner checkpoints completed queries in PostgreSQL. A retry reuses
-eligible checkpoints; unfinished queries restart from their first page. Desktop
-shutdown interrupts only feed synchronization, which resumes from its committed
-local cursor.
+Page offsets and `seen_for_query` are process-local, and nothing persists a
+per-page or per-query checkpoint. If a run stops, rerun the whole campaign:
+already committed batches are safe because source fingerprints and database
+unique constraints make them idempotent. This is a restart-from-source
+strategy, not resumable page-level crawling.
 
 ## Persistence handoff
 
 The campaign creates one ingestion run after provider collection, converts every
 `NormalizedJob` into `CanonicalJobInput`, and writes in batches. Valid structured
 source salary is part of that canonical input. All source records are therefore
-available to deduplication before description-based enrichment, and the same
-description hash gates later deterministic/model enrichment.
+available to deduplication before description-based enrichment.
 
-At the start of each ingest transaction, the repository hashes the incoming
-payloads and refreshes unchanged source rows in one SQL statement. Matching
-payload hashes update `last_seen_at`, `last_scraped_at`, job visibility, and any
-newer LinkedIn detail timestamp; they skip candidate lookup and raw snapshot
-insertion. New or changed rows continue through source-fingerprint and dedupe-
-block advisory locks, and a new raw snapshot is written only for a changed hash.
+At the start of each ingest transaction, one SQL statement finds the incoming
+sources already stored. A known source is skipped unless it now brings a JD its
+job lacks; a skipped source and its job only get `last_seen_at` moved forward
+(`updated_at` is untouched). New sources, and known ones that backfill a JD,
+continue through source-fingerprint and dedupe-block advisory locks.
 
 The `Public job feed` workflow is the operational entry point for collection and publication. The desktop consumes the published feed; it does not run JobSpy.
 

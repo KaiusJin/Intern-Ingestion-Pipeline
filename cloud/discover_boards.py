@@ -20,7 +20,6 @@ from cloud.sources.job_boards.boards import (
     merge_boards,
     save_boards,
 )
-from cloud.sources.job_boards.providers import Scope
 from cloud.sources.job_boards.simplify import fetch_simplify
 
 REGISTRY = DEFAULT_BOARDS_PATH
@@ -32,7 +31,7 @@ def main() -> None:
     args = parser.parse_args()
 
     existing = load_boards(args.registry) if args.registry.exists() else []
-    snapshot = fetch_simplify(Scope())
+    snapshot = fetch_simplify()
     merged = merge_boards(existing, snapshot.boards)
     save_boards(
         args.registry,

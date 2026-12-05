@@ -1,4 +1,4 @@
-"""Campaign lock, the four-month archive and retention cleanup for the job_feed schema.
+"""Campaign lock and the four-month archive for the job_feed schema.
 
 Retention rule: a job stays live for **four months after it was first written
 to the database** (``jobs.created_at``), whether or not sources still list it.
@@ -69,7 +69,7 @@ def acquire_campaign_lock(db):
 
 
 def maintain(db) -> int:
-    """Archive jobs first written over four months ago; prune short-lived history.
+    """Archive jobs first written over four months ago.
 
     Returns the number of jobs archived. Runs after every campaign, complete or
     partial: the rule depends only on each job's age, not on what this run saw.
@@ -77,11 +77,5 @@ def maintain(db) -> int:
     with db.transaction():
         db.execute(ARCHIVE_TABLE_SQL)
         archived = db.execute(ARCHIVE_SQL).rowcount or 0
-        # Successful sweep count is the existing collector's durable full-scan clock.
-        # Keep those lightweight counters, and clear obsolete diagnostic text.
-        db.execute("""
-            UPDATE ingestion_runs SET error_summary=NULL
-            WHERE error_summary IS NOT NULL AND started_at < now()-interval '7 days'
-        """)
     print(f"Archived {archived} jobs first written more than {ARCHIVE_AFTER} ago", flush=True)
     return archived

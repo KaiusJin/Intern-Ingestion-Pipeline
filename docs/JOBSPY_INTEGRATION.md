@@ -6,10 +6,10 @@ This document is the stable reference for the external JobSpy boundary. For the 
 flowchart LR
     Q[Validated JobSpyQuery] --> V[Shared source dispatch]
     V --> D[Pandas DataFrame]
-    D --> S[Stable 21-column frame]
+    D --> S[Stable 18-column frame]
     S --> N[NormalizedJob list]
     N --> L{Campaign LinkedIn row}
-    L -->|yes| H[Post-deduplication cached or fresh detail hydration]
+    L -->|yes| H[Post-deduplication detail hydration]
     L -->|no| C[Canonical ingestion pipeline]
     H --> C
     D -->|empty + captured source error| E[Retryable RuntimeError]
@@ -41,14 +41,11 @@ The source lives in separate `cloud/sources/jobspy/linkedin/` and `cloud/sources
 | `location` | The board's location text (LinkedIn card text; "Remote" for an Indeed remote job) |
 | `location_city` / `location_state` / `location_country` | Indeed's structured location fields, parsed by `cloud.location.resolve_location()` |
 | `date_posted` | Source posted date |
-| `job_type` | Comma-separated source employment types |
 | `work_mode` | The work mode Indeed's attributes state (`remote`, `hybrid`, `onsite`); empty for LinkedIn |
 | `salary_source` | Provider salary origin |
 | `interval` | Salary interval |
 | `min_amount` / `max_amount` | Salary bounds |
 | `currency` | Salary currency |
-| `job_level` | LinkedIn seniority value where supplied |
-| `listing_type` | Source listing type |
 | `description` | Job description |
 
 JobSpy may return zero rows and zero columns for an empty search. `stabilize_jobspy_frame()` adds the full column set and preserves the same output contract for empty and non-empty runs.
@@ -71,19 +68,17 @@ This distinction is used by the campaign retry policy.
 
 ## Query constraints
 
-Callers must obey source-specific JobSpy constraints. Indeed's `hours_old`,
-`job_type + is_remote`, and `easy_apply` combinations are mutually constrained.
-LinkedIn's `hours_old` and `easy_apply` combination is constrained.
-`source_overrides` in `cloud/config/collection_plans.json` is the supported place for source-
-specific query changes.
+`JobSpyQuery` carries only what the campaign sets: sources, search term,
+location, distance, result count, Indeed country, description format, the
+LinkedIn description flag, offset, `hours_old` and verbosity. Every source gets
+the same query shape. The posting-age window (`hours_old`) is the only search
+filter either board receives.
 
 The delivered catalog enables LinkedIn descriptions, but the campaign forces
 the list phase to `linkedin_fetch_description=false`. It first deduplicates Job
-IDs across keyword queries, then uses `LinkedIn.get_job_details()` once per
-missing/stale ID. A PostgreSQL detail cache keyed by source fingerprint reuses
-payloads whose `details_fetched_at` is inside the configured TTL and whose
-title/company/location still match the current card. This keeps the stable
-JobSpy DataFrame contract while avoiding duplicate detail calls.
+IDs across keyword queries and drops every ID the database already holds with
+a JD, then uses `LinkedIn.get_job_details()` once per remaining ID. This keeps
+the stable JobSpy DataFrame contract while avoiding duplicate detail calls.
 
 ## Upgrade procedure
 

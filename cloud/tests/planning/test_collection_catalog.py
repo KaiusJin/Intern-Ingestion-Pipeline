@@ -9,12 +9,13 @@ import pytest
 from cloud.config import DEFAULT_PLAN_PATH
 from cloud.planning.collection_catalog import expand_collection_catalog
 
+CAPS = {"page_size_by_source": {}, "max_results_by_source": {}}
+
 
 def test_default_campaign_only_enables_indeed_and_linkedin() -> None:
     config = json.loads(DEFAULT_PLAN_PATH.read_text(encoding="utf-8"))
 
     assert config["sites"] == ["indeed", "linkedin"]
-    assert "source_overrides" not in config
 
 
 def test_expands_sites_from_config() -> None:
@@ -22,13 +23,11 @@ def test_expands_sites_from_config() -> None:
         "sites": ["indeed", "linkedin"],
         "locations": [{"country_code": "CA"}],
         "keyword_groups": [{"domain": "x", "keywords": ["intern"]}],
-        "source_overrides": {"linkedin": {"easy_apply": True}},
+        "defaults": CAPS,
     }
     plans = expand_collection_catalog(raw)
     assert len(plans) == 1
     assert plans[0]["sites"] == ["indeed", "linkedin"]
-    overrides = plans[0]["query"]["source_overrides"]
-    assert overrides["linkedin"]["easy_apply"] is True
 
 
 @pytest.mark.parametrize(
@@ -49,6 +48,7 @@ def test_default_sites_and_unsupported_country() -> None:
         {
             "locations": [{"country_code": "CA"}],
             "keyword_groups": [{"domain": "x", "keywords": ["intern"]}],
+            "defaults": CAPS,
         }
     )
     assert plans[0]["sites"] == ["indeed", "linkedin"]
@@ -57,6 +57,7 @@ def test_default_sites_and_unsupported_country() -> None:
             {
                 "locations": [{"country_code": "IN"}],
                 "keyword_groups": [{"domain": "x", "keywords": ["intern"]}],
+                "defaults": CAPS,
             }
         )
 
@@ -66,6 +67,7 @@ def test_plans_search_the_whole_country_by_name() -> None:
         {
             "locations": [{"country_code": "us"}, {"country_code": "CA"}],
             "keyword_groups": [{"domain": "x", "keywords": ["intern"]}],
+            "defaults": CAPS,
         }
     )
     assert [(p["query"]["location"], p["query"]["country_indeed"]) for p in plans] == [

@@ -172,36 +172,6 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def _archive_legacy_package(out_dir: Path) -> list[str]:
-    """On a run without a seen store, move a top-level full package into baseline/.
-
-    The top-level ``jobs.jsonl.gz`` (and its ``result.json``) become
-    ``baseline/legacy-<mtime>.*``. The package is moved, not copied: packages live only
-    in ``packages/`` and ``baseline/``, and a top-level file would look like a current one.
-    """
-    moved: list[str] = []
-    jobs = out_dir / "jobs.jsonl.gz"
-    if not jobs.exists():
-        return moved
-    stamp = datetime.fromtimestamp(jobs.stat().st_mtime, UTC).strftime(
-        "%Y-%m-%d_%H-%M-%S"
-    )
-    for name, suffix in (
-        ("jobs.jsonl.gz", "full.jobs.jsonl.gz"),
-        ("result.json", "result.json"),
-    ):
-        source = out_dir / name
-        if source.exists():
-            target = out_dir / "baseline" / f"legacy-{stamp}.{suffix}"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not target.exists():
-                shutil.copy2(source, target)
-                moved.append(str(target.relative_to(out_dir)))
-            if name == "jobs.jsonl.gz":
-                source.unlink()
-    return moved
-
-
 def _append_boards_to_registry(boards_path: Path, new_boards: list[Board]) -> None:
     """Append newly discovered Workday boards to the end of the JSON registry."""
     if not new_boards:
@@ -502,9 +472,6 @@ def run_workday_collection(
 
         seen = SeenStore.load(seen_path)
         full = force_full or not seen.exists
-        legacy = [] if seen.exists else _archive_legacy_package(out_dir)
-        if legacy:
-            log(f"Archived the top-level jobs.jsonl.gz to {', '.join(legacy)}")
         catalog = load_catalog(catalog_path)
         log(
             f"Mode: {'FULL (baseline)' if full else 'incremental'}; seen store "
@@ -717,7 +684,6 @@ def run_workday_collection(
                 "forgotten": forgotten,
                 "catalog_jobs": catalog_size,
             },
-            "legacy_archived": legacy,
         }
         history = write_run_history(
             out_dir / "history", run_id, summary, collected.board_records

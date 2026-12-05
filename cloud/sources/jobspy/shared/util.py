@@ -2,15 +2,13 @@ from __future__ import annotations
 
 import logging
 import re
-from itertools import cycle
 
 import numpy as np
 import requests
 import urllib3
 from markdownify import markdownify as md
-from requests.adapters import HTTPAdapter, Retry
 
-from cloud.sources.jobspy.shared.model import CompensationInterval, JobType, Site
+from cloud.sources.jobspy.shared.model import CompensationInterval, Site
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -28,86 +26,17 @@ def create_logger(name: str):
     return logger
 
 
-class RotatingProxySession:
-    def __init__(self, proxies=None):
-        if isinstance(proxies, str):
-            self.proxy_cycle = cycle([self.format_proxy(proxies)])
-        elif isinstance(proxies, list):
-            self.proxy_cycle = (
-                cycle([self.format_proxy(proxy) for proxy in proxies])
-                if proxies
-                else None
-            )
-        else:
-            self.proxy_cycle = None
+def create_session(*, clear_cookies: bool = False) -> requests.Session:
+    """A requests session; ``clear_cookies`` drops cookies before every request."""
+    session = requests.Session()
+    if clear_cookies:
+        send = session.request
 
-    @staticmethod
-    def format_proxy(proxy):
-        """Utility method to format a proxy string into a dictionary."""
-        if proxy.startswith("http://") or proxy.startswith("https://"):
-            return {"http": proxy, "https": proxy}
-        if proxy.startswith("socks5://"):
-            return {"http": proxy, "https": proxy}
-        return {"http": f"http://{proxy}", "https": f"http://{proxy}"}
+        def request(method, url, **kwargs):
+            session.cookies.clear()
+            return send(method, url, **kwargs)
 
-
-class RequestsRotating(RotatingProxySession, requests.Session):
-    def __init__(self, proxies=None, has_retry=False, delay=1, clear_cookies=False):
-        RotatingProxySession.__init__(self, proxies=proxies)
-        requests.Session.__init__(self)
-        self.clear_cookies = clear_cookies
-        self.allow_redirects = True
-        self.setup_session(has_retry, delay)
-
-    def setup_session(self, has_retry, delay):
-        if has_retry:
-            retries = Retry(
-                total=3,
-                connect=3,
-                status=3,
-                status_forcelist=[500, 502, 503, 504, 429],
-                backoff_factor=delay,
-            )
-            adapter = HTTPAdapter(max_retries=retries)
-            self.mount("http://", adapter)
-            self.mount("https://", adapter)
-
-    def request(self, method, url, **kwargs):
-        if self.clear_cookies:
-            self.cookies.clear()
-
-        if self.proxy_cycle:
-            next_proxy = next(self.proxy_cycle)
-            if next_proxy["http"] != "http://localhost":
-                self.proxies = next_proxy
-            else:
-                self.proxies = {}
-        return requests.Session.request(self, method, url, **kwargs)
-
-
-
-def create_session(
-    *,
-    proxies: dict | str | None = None,
-    ca_cert: str | None = None,
-    has_retry: bool = False,
-    delay: int = 1,
-    clear_cookies: bool = False,
-) -> requests.Session:
-    """
-    Creates a requests session with optional proxy and retry settings.
-    :return: A session object
-    """
-    session = RequestsRotating(
-        proxies=proxies,
-        has_retry=has_retry,
-        delay=delay,
-        clear_cookies=clear_cookies,
-    )
-
-    if ca_cert:
-        session.verify = ca_cert
-
+        session.request = request
     return session
 
 
@@ -175,7 +104,6 @@ def extract_salary(
     upper_limit=700000,
     hourly_threshold=350,
     monthly_threshold=30000,
-    enforce_annual_salary=False,
 ):
     """
     Extracts salary information from a string and returns the salary interval, min and max salary values, and currency.
@@ -232,38 +160,12 @@ def extract_salary(
             and lower_limit <= annual_max_salary <= upper_limit
             and annual_min_salary < annual_max_salary
         ):
-            if enforce_annual_salary:
-                return interval, annual_min_salary, annual_max_salary, "USD"
-            else:
-                return interval, min_salary, max_salary, "USD"
+            return interval, min_salary, max_salary, "USD"
     return None, None, None, None
 
 
 def map_str_to_site(site_name: str) -> Site:
     return Site[site_name.upper()]
-
-
-def get_enum_from_value(value_str):
-    for job_type in JobType:
-        if value_str in job_type.value:
-            return job_type
-    raise Exception(f"Invalid job type: {value_str}")
-
-
-def convert_to_annual(job_data: dict):
-    if job_data["interval"] == "hourly":
-        job_data["min_amount"] *= 2080
-        job_data["max_amount"] *= 2080
-    if job_data["interval"] == "monthly":
-        job_data["min_amount"] *= 12
-        job_data["max_amount"] *= 12
-    if job_data["interval"] == "weekly":
-        job_data["min_amount"] *= 52
-        job_data["max_amount"] *= 52
-    if job_data["interval"] == "daily":
-        job_data["min_amount"] *= 260
-        job_data["max_amount"] *= 260
-    job_data["interval"] = "yearly"
 
 
 # The columns scrape_jobs() returns, in order; the adapter's frame contract.

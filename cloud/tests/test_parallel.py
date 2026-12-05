@@ -32,7 +32,6 @@ def job(fingerprint: str, source: str = "indeed", description: str | None = None
 def definition(term: str, country: str, sites=("indeed", "linkedin")) -> dict:
     return {
         "name": f"{country}-{term}",
-        "enabled": True,
         "country_code": country,
         "sites": list(sites),
         "query": {"search_term": term, "location": country},
@@ -245,15 +244,12 @@ def test_jobs_and_listings_round_trip(tmp_path: Path):
     assert [j.source_fingerprint for j in parallel.read_jobs(path)] == ["a", "b"]
     assert parallel.read_jobs(tmp_path / "missing.jsonl.gz") == []
     listing = SimplifyListing(
-        "internships",
         "1",
         "Acme",
         "SWE Intern",
         "https://x",
         Location(city="New York City", region_code="NY", country_code="US"),
-        "internship",
         1793000000,
-        "Software",
     )
     restored = parallel._listing_from_dict(
         json.loads(json.dumps(parallel._listing_to_dict(listing)))
@@ -497,22 +493,18 @@ def _collector_artifacts(root: Path) -> None:
             "sweep_number": 4,
             "sweep_mode": "full",
             "hours_old": None,
-            "plan_count": 2,
             "linkedin": [],
         },
     )
     parallel.write_json(root / "discover" / "discover.json", {"stats": {}})
     parallel.write_jobs(root / "discover" / "stapply.jsonl.gz", [job("s", "oracle")])
     listing = SimplifyListing(
-        "internships",
         "9",
         "Acme",
         "Software Engineer Intern",
         "https://acme.example/jobs/9",
         Location(city="Austin", region_code="TX", country_code="US"),
-        "internship",
         1793000000,
-        "Software",
     )
     parallel.write_json(root / "discover" / "simplify.json", [parallel._listing_to_dict(listing)])
     _shard(root, "indeed", "indeed", [job("i")], stats={"succeeded": 1})
