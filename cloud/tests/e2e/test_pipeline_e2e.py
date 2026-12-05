@@ -22,6 +22,9 @@ from ingestion_domain.normalized_job import (
 )
 
 
+def _nonzero(counts: dict[str, int]) -> dict[str, int]:
+    return {key: value for key, value in counts.items() if value}
+
 def test_full_artifact_pipeline_e2e(tmp_path: Path) -> None:
     """Exercise plan -> shard collection -> merge -> gap_fill -> DB ingestion end-to-end."""
     root = tmp_path / "artifacts"
@@ -217,7 +220,7 @@ def test_full_artifact_pipeline_e2e(tmp_path: Path) -> None:
     )
 
     # gh-new + li-999 merge into 1 canonical Acme job; Gamma Cloud + Beta Labs create 2 more.
-    assert dict(+report.outcomes) == {"created": 3, "merged": 1}
+    assert _nonzero(report["outcomes"]) == {"created": 3, "merged": 1}
     assert len(db.jobs) == 3
     assert len(db.job_sources) == 4
 

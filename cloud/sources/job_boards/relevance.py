@@ -44,15 +44,11 @@ INTERN_TITLE = re.compile(
 )
 
 
-def title_kind(title: str, *, intern_hint: bool = False) -> str | None:
-    """Return 'internship' for in-scope CS internship titles, else None."""
+def is_cs_internship(title: str, *, intern_hint: bool = False) -> bool:
+    """A CS internship / co-op title; ``intern_hint`` when the source already says intern."""
     if ALWAYS_REJECT_TITLE.search(title):
-        return None
+        return False
     strong = bool(CS_TITLE.search(title))
     weak = bool(WEAK_CS_TITLE.search(title)) and not NON_CS_TITLE.search(title)
-    if not (strong or weak):
-        return None
-    if intern_hint or INTERN_TITLE.search(title):
-        return "internship"
-    return None
+    return (strong or weak) and bool(intern_hint or INTERN_TITLE.search(title))
 

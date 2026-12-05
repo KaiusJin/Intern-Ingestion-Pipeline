@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 from datetime import date
 from enum import StrEnum
-from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from pydantic import BaseModel, Field
@@ -24,8 +23,6 @@ class Salary(BaseModel):
     interval: str | None = None
     minimum: float | None = None
     maximum: float | None = None
-    currency: str | None = None
-    source: str | None = None
 
 
 class NormalizedJob(BaseModel):
@@ -44,7 +41,8 @@ class NormalizedJob(BaseModel):
     salary: Salary | None = None
     # The work mode as the source states it; None lets derive_work_mode infer it.
     work_mode: WorkMode | None = None
-    raw: dict[str, Any] = Field(default_factory=dict)
+    # The dataset a board job came through ("simplify", "stapply"); None otherwise.
+    via: str | None = None
 
 
 def build_source_fingerprint(

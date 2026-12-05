@@ -12,8 +12,6 @@ class ParsedSalary:
     interval: str
     minimum: Decimal | None
     maximum: Decimal | None
-    currency: str
-    source: str = "description"
 
 
 _NUMBER = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
@@ -106,36 +104,20 @@ class SalaryCandidate:
     salary: ParsedSalary | None
 
 
-def extract_salary_from_description(
-    description: str | None,
-    *,
-    country_code: str | None = None,
-) -> ParsedSalary | None:
+def extract_salary_from_description(description: str | None) -> ParsedSalary | None:
     """Select one base salary with score >= 6; unknown pay remains None."""
     candidates = sorted(
         (
             c
-            for c in salary_candidates(description, country_code=country_code)
+            for c in salary_candidates(description)
             if c.category == "base" and c.score >= 6 and c.salary is not None
         ),
         key=lambda c: (-c.score, c.start),
     )
-    if not candidates:
-        return None
-    currencies = {c.salary.currency for c in candidates}
-    if len(currencies) > 1:
-        if country_code not in {"CA", "US"}:
-            return None
-        currency = "CAD" if country_code == "CA" else "USD"
-        candidates = [c for c in candidates if c.salary.currency == currency]
     return candidates[0].salary if candidates else None
 
 
-def salary_candidates(
-    description: str | None,
-    *,
-    country_code: str | None = None,
-) -> list[SalaryCandidate]:
+def salary_candidates(description: str | None) -> list[SalaryCandidate]:
     """Scan amounts first, then score their local context; never return plain numbers."""
     if not description:
         return []
@@ -162,11 +144,9 @@ def salary_candidates(
             hi_suffix = groups["max_k"] or groups["min_k"]
             minimum = _amount(groups["minimum"], lo_suffix)
             maximum = _amount(groups["maximum"], hi_suffix)
-            codes = " ".join(filter(None, match.group("prefix1", "prefix2", "suffix")))
         else:
             minimum = _amount(groups["amount"], groups["amount_k"])
             maximum = None
-            codes = " ".join(filter(None, match.group("prefix", "suffix")))
         strong = description[max(0, start - 80) : end + 80]
         period_context = description[max(0, start - 50) : end + 30]
         local_span = (start - max(0, start - 50), end - max(0, start - 50))
@@ -213,11 +193,7 @@ def salary_candidates(
         if _UNSUPPORTED_CURRENCY.search(description[max(0, start - 8) : end + 8]):
             category = "unsupported_currency"
         interval = interval or _infer_interval(minimum, maximum)
-        currency = _detect_currency(codes, country_code)
-        if not re.search(_CURRENCY_CODE + r"|(?<![A-Za-z_])(?:CA|C|US)\$", codes, re.I):
-            # Only the nearby field may supply a code for an otherwise bare $.
-            currency = _detect_currency(description[max(0, start - 15) : end + 15], country_code)
-        salary = _validated(interval, minimum, maximum, currency) if interval else None
+        salary = _validated(interval, minimum, maximum) if interval else None
         results.append(SalaryCandidate(match.group(0).strip(), start, end, score, category, salary))
     return results
 
@@ -257,14 +233,9 @@ def _in_salary_section(prefix: str) -> bool:
 
 
 def validated_salary(
-    *,
-    interval: str,
-    minimum: Decimal | None,
-    maximum: Decimal | None,
-    currency: str,
-    source: str,
+    *, interval: str, minimum: Decimal | None, maximum: Decimal | None
 ) -> ParsedSalary | None:
-    return _validated(interval, minimum, maximum, currency, source=source)
+    return _validated(interval, minimum, maximum)
 
 
 def _detect_interval(text: str, amount_span: tuple[int, int]) -> str | None:
@@ -313,14 +284,6 @@ def _infer_interval(
     return None
 
 
-def _detect_currency(text: str, country_code: str | None) -> str:
-    if re.search(r"(?<![A-Za-z_])(?:CA\$|C\$|CAD(?![A-Za-z_]))", text, re.I):
-        return "CAD"
-    if re.search(r"(?<![A-Za-z_])(?:US\$|USD(?![A-Za-z_]))", text, re.I):
-        return "USD"
-    return "CAD" if country_code == "CA" else "USD"
-
-
 def _amount(value: str, suffix: str | None) -> Decimal:
     try:
         amount = Decimal(value.replace(",", ""))
@@ -330,12 +293,7 @@ def _amount(value: str, suffix: str | None) -> Decimal:
 
 
 def _validated(
-    interval: str,
-    minimum: Decimal | None,
-    maximum: Decimal | None,
-    currency: str,
-    *,
-    source: str = "description",
+    interval: str, minimum: Decimal | None, maximum: Decimal | None
 ) -> ParsedSalary | None:
     if interval == "biweekly":
         minimum = minimum / 2 if minimum is not None else None
@@ -351,10 +309,4 @@ def _validated(
     values = [value for value in (minimum, maximum) if value is not None]
     if not all(lower <= value <= upper for value in values):
         return None
-    return ParsedSalary(
-        interval=interval,
-        minimum=minimum,
-        maximum=maximum,
-        currency=currency,
-        source=source,
-    )
+    return ParsedSalary(interval=interval, minimum=minimum, maximum=maximum)

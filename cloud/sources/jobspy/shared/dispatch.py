@@ -8,10 +8,9 @@ import pandas as pd
 from cloud.sources.jobspy.indeed import Indeed
 from cloud.sources.jobspy.linkedin import LinkedIn
 from cloud.sources.jobspy.shared.model import Location, JobResponse, Country
-from cloud.sources.jobspy.shared.model import SalarySource, ScraperInput, Site
+from cloud.sources.jobspy.shared.model import ScraperInput, Site
 from cloud.sources.jobspy.shared.util import (
     set_logger_level,
-    extract_salary,
     create_logger,
     map_str_to_site,
     desired_order,
@@ -26,7 +25,6 @@ def scrape_jobs(
     results_wanted: int = 15,
     country_indeed: str = "usa",
     description_format: str = "markdown",
-    linkedin_fetch_description: bool | None = False,
     offset: int | None = 0,
     hours_old: int = None,
     verbose: int = 0,
@@ -63,7 +61,6 @@ def scrape_jobs(
         location=location,
         distance=distance,
         description_format=description_format,
-        linkedin_fetch_description=linkedin_fetch_description,
         results_wanted=results_wanted,
         offset=offset,
         hours_old=hours_old,
@@ -121,23 +118,6 @@ def scrape_jobs(
                 )
                 job_data["min_amount"] = compensation_obj.get("min_amount")
                 job_data["max_amount"] = compensation_obj.get("max_amount")
-                job_data["currency"] = compensation_obj.get("currency", "USD")
-                job_data["salary_source"] = SalarySource.DIRECT_DATA.value
-            else:
-                if country_enum == Country.USA:
-                    (
-                        job_data["interval"],
-                        job_data["min_amount"],
-                        job_data["max_amount"],
-                        job_data["currency"],
-                    ) = extract_salary(job_data["description"])
-                    job_data["salary_source"] = SalarySource.DESCRIPTION.value
-
-            job_data["salary_source"] = (
-                job_data["salary_source"]
-                if "min_amount" in job_data and job_data["min_amount"]
-                else None
-            )
 
             job_df = pd.DataFrame([job_data])
             jobs_dfs.append(job_df)

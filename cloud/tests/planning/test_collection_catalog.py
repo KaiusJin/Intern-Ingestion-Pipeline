@@ -9,7 +9,7 @@ import pytest
 from cloud.config import DEFAULT_PLAN_PATH
 from cloud.planning.collection_catalog import expand_collection_catalog
 
-CAPS = {"page_size_by_source": {}, "max_results_by_source": {}}
+CAPS = {"page_size_by_source": {}, "max_results_by_source": {}, "recent_hours": 48}
 
 
 def test_default_campaign_only_enables_indeed_and_linkedin() -> None:
@@ -74,12 +74,3 @@ def test_plans_search_the_whole_country_by_name() -> None:
         ("United States", "USA"),
         ("Canada", "Canada"),
     ]
-
-
-def test_collection_window_starts_full_then_refreshes_every_ten() -> None:
-    from cloud.planning import sweep
-
-    assert sweep.collection_hours_window(0, recent_hours=48, full_sweep_every=10) is None
-    assert sweep.collection_hours_window(1, recent_hours=48, full_sweep_every=10) == 48
-    assert sweep.collection_hours_window(9, recent_hours=48, full_sweep_every=10) == 48
-    assert sweep.collection_hours_window(10, recent_hours=48, full_sweep_every=10) is None

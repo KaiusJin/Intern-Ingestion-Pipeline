@@ -45,22 +45,17 @@ def collect_db_stats(db: Any, since: Any) -> dict[str, Any]:
         (since, since, since),
     )
     sources: dict[str, dict[str, int]] = {}
-    for source, live_jobs, seen, new in db.execute(
+    for source, live_jobs, new in db.execute(
         """
         SELECT s.source,
                count(DISTINCT s.job_id),
-               count(*) FILTER (WHERE s.last_seen_at >= %s),
-               count(*) FILTER (WHERE s.first_seen_at >= %s)
-        FROM job_sources s JOIN jobs j ON j.id = s.job_id
+               count(*) FILTER (WHERE s.created_at >= %s)
+        FROM job_sources s
         GROUP BY s.source ORDER BY 2 DESC
         """,
-        (since, since),
+        (since,),
     ).fetchall():
-        sources[str(source)] = {
-            "live_jobs": int(live_jobs),
-            "seen_this_run": int(seen),
-            "new_this_run": int(new),
-        }
+        sources[str(source)] = {"live_jobs": int(live_jobs), "new_this_run": int(new)}
     breakdowns = {
         name: _pairs(db, f"SELECT {expr}, count(*) FROM jobs j GROUP BY 1 ORDER BY 2 DESC")
         for name, expr in BREAKDOWNS.items()

@@ -31,7 +31,7 @@ from cloud.sources.job_boards.providers import (
     scoped_location,
     with_country,
 )
-from cloud.sources.job_boards.relevance import title_kind
+from cloud.sources.job_boards.relevance import is_cs_internship
 from cloud.sources.work_mode import source_work_mode
 from ingestion_domain.normalized_job import (
     NormalizedJob,
@@ -59,7 +59,7 @@ COLUMNS = (
     "is_remote",
     "workplace_type",
 )
-# Cheap SQL prefilter; ``title_kind`` makes the real decision in Python.
+# Cheap SQL prefilter; ``is_cs_internship`` makes the real decision in Python.
 _INTERN_SQL = (
     r"\b(intern|interns|internship|co-?op|coop|student|fellows?|fellowship|residency|"
     r"resident|apprentice|trainee|placement)\b"
@@ -118,11 +118,9 @@ def rows_to_jobs(rows: Iterable[dict[str, Any]]) -> StapplyCollection:
                 board = board_from_url(url, row.get("company"))
                 if board is not None:
                     found_boards.append(board)
-            result.stats["self_polled_rows"] += 1
             continue
         title = str(row.get("title") or "").strip()
-        kind = title_kind(title)
-        if kind is None:
+        if not is_cs_internship(title):
             result.stats["rejected_title"] += 1
             continue
         country = row.get("country_iso")
@@ -132,11 +130,9 @@ def rows_to_jobs(rows: Iterable[dict[str, Any]]) -> StapplyCollection:
         remote = mode is WorkMode.REMOTE or (mode is None and bool(row.get("is_remote")))
         parsed_location = scoped_location(places, remote=remote)
         if parsed_location is None:
-            result.stats["rejected_location"] += 1
             continue
         url = row.get("url") or row.get("apply_url")
         if not title or not url:
-            result.stats["rejected_incomplete"] += 1
             continue
         job_id = str(row.get("ats_id") or row.get("uuid") or url)
         description = row.get("description")
@@ -154,7 +150,7 @@ def rows_to_jobs(rows: Iterable[dict[str, Any]]) -> StapplyCollection:
             date_posted=_date(row.get("posted_at")),
             work_mode=mode,
             description=description or None,
-            raw={"via": "stapply"},
+            via="stapply",
         )
         jobs[job.source_fingerprint] = job
         result.stats[f"kept_{ats}"] += 1

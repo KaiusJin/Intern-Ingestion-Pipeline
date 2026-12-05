@@ -21,10 +21,10 @@ from urllib.parse import urlsplit
 
 import requests
 
+from ingestion_domain.normalized_job import NormalizedJob
 from workday_collector.archive import JsonlArchive
 from workday_collector.boards import Board
 from workday_collector.console import log as console_log
-from workday_collector.domain.normalized_job import NormalizedJob
 from workday_collector.ops import HttpMetrics, ResourceSampler, human_bytes
 from workday_collector.providers import BoardResult, fetch_workday
 from workday_collector.throttle import (

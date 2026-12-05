@@ -9,30 +9,29 @@ from ingestion_domain.salary import (
 
 
 @pytest.mark.parametrize(
-    "text,currency,minimum,maximum,interval",
+    "text,minimum,maximum,interval",
     [
-        ("$25–35 CAD/hour", "CAD", "25", "35", "hourly"),
-        ("$80k–100k annually", "USD", "80000", "100000", "yearly"),
-        ("$1,500–2,000 weekly", "USD", "1500", "2000", "weekly"),
-        ("USD $21.00 - USD $24.00 /Hr.", "USD", "21", "24", "hourly"),
-        ("CAD25–35/hour", "CAD", "25", "35", "hourly"),
-        ("$200–300 daily", "USD", "200", "300", "daily"),
-        ("$3,000–4,000 monthly", "USD", "3000", "4000", "monthly"),
-        ("$2,000–3,000 biweekly", "USD", "1000", "1500", "weekly"),
-        ("$2,000–3,000 every two weeks", "USD", "1000", "1500", "weekly"),
-        ("$2,000–3,000 every 2 weeks", "USD", "1000", "1500", "weekly"),
-        ("$2,000–3,000 fortnightly", "USD", "1000", "1500", "weekly"),
-        ("$2,000–3,000 bi-weekly", "USD", "1000", "1500", "weekly"),
-        ("$2,000–3,000 每两周", "USD", "1000", "1500", "weekly"),
-        ("$25/hour, paid every two weeks", "USD", "25", None, "hourly"),
-        ("Annual salary $52,000, paid biweekly", "USD", "52000", None, "yearly"),
+        ("$25–35 CAD/hour", "25", "35", "hourly"),
+        ("$80k–100k annually", "80000", "100000", "yearly"),
+        ("$1,500–2,000 weekly", "1500", "2000", "weekly"),
+        ("USD $21.00 - USD $24.00 /Hr.", "21", "24", "hourly"),
+        ("CAD25–35/hour", "25", "35", "hourly"),
+        ("$200–300 daily", "200", "300", "daily"),
+        ("$3,000–4,000 monthly", "3000", "4000", "monthly"),
+        ("$2,000–3,000 biweekly", "1000", "1500", "weekly"),
+        ("$2,000–3,000 every two weeks", "1000", "1500", "weekly"),
+        ("$2,000–3,000 every 2 weeks", "1000", "1500", "weekly"),
+        ("$2,000–3,000 fortnightly", "1000", "1500", "weekly"),
+        ("$2,000–3,000 bi-weekly", "1000", "1500", "weekly"),
+        ("$2,000–3,000 每两周", "1000", "1500", "weekly"),
+        ("$25/hour, paid every two weeks", "25", None, "hourly"),
+        ("Annual salary $52,000, paid biweekly", "52000", None, "yearly"),
     ],
 )
-def test_salary_values_and_units(text, currency, minimum, maximum, interval):
+def test_salary_values_and_units(text, minimum, maximum, interval):
     result = extract_salary_from_description(text)
     assert result is not None
-    assert (result.currency, result.minimum, result.maximum, result.interval) == (
-        currency,
+    assert (result.minimum, result.maximum, result.interval) == (
         Decimal(minimum),
         Decimal(maximum) if maximum else None,
         interval,
@@ -65,15 +64,6 @@ def test_currency_words_do_not_trigger_unrelated_context(text):
     ],
 )
 def test_unknown_and_unsupported_pay_is_not_invented(text):
-    assert extract_salary_from_description(text) is None
-
-
-def test_selects_one_explicit_currency_without_conversion():
-    text = "CAD 55/hr, USD 60/hr"
-    us = extract_salary_from_description(text, country_code="US")
-    ca = extract_salary_from_description(text, country_code="CA")
-    assert (us.currency, us.minimum) == ("USD", Decimal("60"))
-    assert (ca.currency, ca.minimum) == ("CAD", Decimal("55"))
     assert extract_salary_from_description(text) is None
 
 
@@ -142,37 +132,24 @@ def test_salary_section_intro_covers_location_specific_rates():
         "The minimum and maximum full-time annual salaries for this role are listed below. "
         "These figures apply only to candidates hired in these locations. "
         "Part-time roles are prorated based on agreed working hours.\n"
-        "McLean, VA: $176,000 - $176,000\nNew York, NY: $192,000 - $192,000",
-        country_code="US",
+        "McLean, VA: $176,000 - $176,000\nNew York, NY: $192,000 - $192,000"
     )
     assert result.minimum == result.maximum == Decimal("176000")
     assert result.interval == "yearly"
 
 
 def test_sentence_punctuation_does_not_hide_an_amount():
-    result = extract_salary_from_description("The hourly rate is $55.", country_code="US")
+    result = extract_salary_from_description("The hourly rate is $55.")
     assert result.minimum == Decimal("55")
     assert result.interval == "hourly"
 
 
-def test_structured_salary_rejects_implausible_and_description_sources():
+def test_structured_salary_rejects_implausible_values():
     from ingestion_domain.jobs import structured_salary_range
     from ingestion_domain.normalized_job import Salary
 
-    assert (
-        structured_salary_range(
-            Salary(interval="yearly", minimum=24, maximum=29, currency="USD", source="direct_data"),
-            country_code="US",
-        )
-        is None
-    )
-    assert (
-        structured_salary_range(
-            Salary(interval="hourly", minimum=24, maximum=29, currency="USD", source="description"),
-            country_code="US",
-        )
-        is None
-    )
+    assert structured_salary_range(Salary(interval="yearly", minimum=24, maximum=29)) is None
+    assert structured_salary_range(Salary(interval="hourly", minimum=24, maximum=29)) is not None
 
 
 def test_hourly_salary_normalizes_all_intervals() -> None:

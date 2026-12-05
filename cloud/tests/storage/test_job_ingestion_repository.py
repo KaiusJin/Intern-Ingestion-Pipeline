@@ -30,21 +30,21 @@ def test_merged_content_is_reclassified_when_finalized():
         normalized,
         scraped_at=datetime.now(UTC),
     )
-    current = job_values(canonical, datetime.now(UTC))
+    current = job_values(canonical)
     current.update(
         {
             "description": "Build APIs",
             "work_mode": "unknown",
         }
     )
-    assert refresh_canonical_fields(current, canonical, datetime.now(UTC))
+    assert refresh_canonical_fields(current, canonical)
     finalize_canonical_job(current)
 
     assert current["description"] == canonical.description
     assert current["job_category"] == "software_engineering"
 
 
-def test_existing_sources_are_skipped_and_only_marked_seen():
+def test_existing_sources_are_skipped_without_writes():
     class FakeResult:
         async def fetchall(self):
             return [{"source_fingerprint": "ab" * 32}]
@@ -81,7 +81,6 @@ def test_existing_sources_are_skipped_and_only_marked_seen():
         JobIngestionRepository(None)._skip_existing_sources(
             connection,
             jobs=[canonical],
-            scraped_at=datetime.now(UTC),
         )
     )
 
@@ -89,7 +88,7 @@ def test_existing_sources_are_skipped_and_only_marked_seen():
     assert len(connection.executed) == 1
     query = connection.executed[0][0]
     assert "j.description IS NOT NULL" in query
-    assert query.count("SET last_seen_at") == 2 and "updated_at" not in query
+    assert "UPDATE" not in query  # a skipped source is not written at all
 
 
 def test_merge_replaces_location_atomically_with_more_specific_place():
@@ -120,8 +119,8 @@ def test_merge_replaces_location_atomically_with_more_specific_place():
         ),
         scraped_at=now,
     )
-    current = job_values(remote, now)
-    refresh_canonical_fields(current, toronto, now)
+    current = job_values(remote)
+    refresh_canonical_fields(current, toronto)
     assert (
         current["city"],
         current["region_code"],
@@ -157,8 +156,8 @@ def test_merge_replaces_location_atomically_with_more_specific_place():
         ),
         scraped_at=now,
     )
-    current_wa = job_values(wa_only, now)
-    refresh_canonical_fields(current_wa, vancouver, now)
+    current_wa = job_values(wa_only)
+    refresh_canonical_fields(current_wa, vancouver)
     assert (
         current_wa["city"],
         current_wa["region_code"],
@@ -193,7 +192,6 @@ def test_merge_replaces_salary_atomically_as_a_group():
                 "company": "Example",
                 "location": "Toronto, ON, Canada",
                 "min_amount": 30,
-                "currency": "USD",
                 "interval": "hourly",
             }
         ),
@@ -210,7 +208,6 @@ def test_merge_replaces_salary_atomically_as_a_group():
                 "location": "Toronto, ON, Canada",
                 "min_amount": 90000,
                 "max_amount": 120000,
-                "currency": "CAD",
                 "interval": "yearly",
             }
         ),
@@ -218,12 +215,12 @@ def test_merge_replaces_salary_atomically_as_a_group():
     )
 
     # Empty salary receives the entire incoming hourly salary pair atomically.
-    current = job_values(no_salary, now)
-    refresh_canonical_fields(current, hourly_min_only, now)
+    current = job_values(no_salary)
+    refresh_canonical_fields(current, hourly_min_only)
     assert (current["salary_min"], current["salary_max"]) == (Decimal("30.00"), None)
 
     # Existing partial salary (min only) must NOT splice max from another source.
-    refresh_canonical_fields(current, yearly_range, now)
+    refresh_canonical_fields(current, yearly_range)
     assert (current["salary_min"], current["salary_max"]) == (Decimal("30.00"), None)
 
 
@@ -245,7 +242,7 @@ def test_finalize_canonical_job_runs_classification_and_regex_once():
         ),
         scraped_at=now,
     )
-    row = job_values(canonical, now)
+    row = job_values(canonical)
     assert row["job_category"] == "other"
     assert row["skill_tags"] == []
     assert row["salary_min"] is None

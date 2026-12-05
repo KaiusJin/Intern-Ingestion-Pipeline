@@ -41,10 +41,9 @@ def expand_collection_catalog(raw: Any) -> list[dict[str, Any]]:
                             "country_indeed": COUNTRY_INDEED_NAMES[country_code],
                             "distance": defaults.get("distance", 100),
                             "description_format": "markdown",
-                            "linkedin_fetch_description": defaults.get(
-                                "linkedin_fetch_description", True
-                            ),
                             "verbose": defaults.get("verbose", 1),
+                            # Every run asks both boards only for recent postings.
+                            "hours_old": defaults["recent_hours"],
                         },
                         # Per source: Indeed has no practical rate limit and pages
                         # with a cursor, so it is read to the end in one call.

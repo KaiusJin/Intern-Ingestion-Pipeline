@@ -95,14 +95,6 @@ def hourly_salary(value: Decimal | None, interval: str | None) -> Decimal | None
     return (annual / Decimal("2080")).quantize(Decimal("0.01")) if annual is not None else None
 
 
-def default_salary_currency(country_code: str | None) -> str:
-    return {
-        "CA": "CAD",
-        "US": "USD",
-        "GB": "GBP",
-    }.get(country_code or "", "USD")
-
-
 def ensure_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)

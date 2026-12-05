@@ -40,6 +40,7 @@ from typing import Any
 
 import requests
 
+from ingestion_domain.normalized_job import NormalizedJob
 from workday_collector import DEFAULT_BOARDS_PATH
 from workday_collector.archive import JsonlArchive
 from workday_collector.boards import Board, load_boards, merge_boards
@@ -53,7 +54,6 @@ from workday_collector.collector import (
     host_key,
 )
 from workday_collector.console import configure_log_file, log
-from workday_collector.domain.normalized_job import NormalizedJob
 from workday_collector.history import (
     DEFAULT_RETENTION_DAYS,
     backoff_active,

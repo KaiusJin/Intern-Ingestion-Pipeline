@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from workday_collector.domain.normalized_job import WorkMode
-from workday_collector.location import is_remote_location
+from cloud.location import is_remote_location
+from ingestion_domain.normalized_job import WorkMode
 from workday_collector.providers import (
     _should_fetch_detail,
     fetch_workday,

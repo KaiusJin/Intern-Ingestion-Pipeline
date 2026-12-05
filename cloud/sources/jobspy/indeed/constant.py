@@ -38,7 +38,6 @@ job_search_query = """
             }}
             compensation {{
                 estimated {{
-                currencyCode
                 baseSalary {{
                     unitOfWork
                     range {{
@@ -58,7 +57,6 @@ job_search_query = """
                     }}
                 }}
                 }}
-                currencyCode
             }}
             attributes {{
                 key

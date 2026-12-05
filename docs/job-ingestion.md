@@ -11,14 +11,12 @@ The ingestion module turns source-specific JobSpy results into stable internal r
 | Query contract | `cloud/sources/jobspy/adapter.py` | Validates the arguments passed to JobSpy |
 | JobSpy boundary | `cloud/sources/jobspy/adapter.py` | Calls vendored JobSpy and normalizes rows |
 | Collection catalog | `cloud/planning/collection_catalog.py` | Expands JSON plans into executable definitions |
-| Sweep cadence | `cloud/planning/sweep.py` | Chooses a full sweep or a rolling `hours_old` window |
 | JobSpy stage | `cloud/sources/jobspy/stage.py` | Runs every Indeed/LinkedIn query with retries and source circuits, then hydrates LinkedIn details |
 | Job-board stage | `cloud/sources/job_boards/stage.py` | Loads SimplifyJobs and Stapply, then polls every board |
 | Post-collection pipeline | `cloud/pipeline/` | Persists and deduplicates, then enriches salary and recruiting term |
 | Campaign runner | `cloud/campaign.py` | Orchestrates planning, both source stages and the pipeline |
 | Source monitor | `cloud/ops/monitor.py` | Per-collector counts and SimplifyJobs recall for the ops report |
-| Job boards | `cloud/sources/job_boards/` | Polls public Greenhouse / Lever / Ashby boards and emits `NormalizedJob` (Workday boards are skipped here; `workday_collector` polls them on CSC) |
-| Board registry | `cloud/config/job_boards.json` | Company boards to poll; refreshed by `cloud/discover_boards.py` |
+| Job boards | `cloud/sources/job_boards/` | Polls public Greenhouse / Lever / Ashby boards and emits `NormalizedJob` (`workday_collector` polls Workday on CSC) |
 
 The Indeed and LinkedIn implementations live in separate `sources/jobspy/indeed/`
 and `sources/jobspy/linkedin/` directories under `cloud/`. Their models,
@@ -27,7 +25,7 @@ integrated source with the cloud dependency list in `cloud/requirements.txt`.
 
 ## Input contract
 
-`JobSpyQuery` contains the source list, search term, location, distance, result count, Indeed country, description format, LinkedIn description flag, offset, age filter (`hours_old`) and verbosity. Every source gets the same query shape; the age filter is the only search filter either board receives.
+`JobSpyQuery` contains the source list, search term, location, distance, result count, Indeed country, description format, offset, age filter (`hours_old`) and verbosity. Every source gets the same query shape; the age filter (`defaults.recent_hours`, 48) is the only search filter either board receives.
 
 ## Processing a query
 
@@ -42,9 +40,7 @@ integrated source with the cloud dependency list in `cloud/requirements.txt`.
 
 JobSpy returns a pandas DataFrame. A no-result response can have zero rows and zero columns; stabilization converts it into zero rows with the full stable column contract. Columns outside that set are dropped.
 
-`NormalizedJob` holds the source fingerprint, source job id, source/direct URLs, title, company, location, posted date, description, salary, the source's own work mode, and `raw`.
-
-The raw row is retained for diagnostics and reprocessing. It is not the public API payload.
+`NormalizedJob` holds the source fingerprint, source job id, source/direct URLs, title, company, location, posted date, description, salary, the source's own work mode, and `via` (the dataset a board job came through: `simplify`, `stapply`, or none).
 
 ## Logged source failures
 
@@ -61,38 +57,24 @@ accumulate logging handlers.
 
 ## ATS board sources
 
-Greenhouse, Lever, Ashby and Workday publish the open postings of a company
-without authentication, so the collector polls company boards instead of
-running keyword searches on LinkedIn or Indeed:
+Greenhouse, Lever and Ashby publish the open postings of a company without
+authentication, so the collector polls company boards instead of running
+keyword searches on LinkedIn or Indeed. Workday boards are polled by
+`workday_collector` on CSC (see the root README).
 
 | Provider | Endpoint | Notes |
 |---|---|---|
-| `greenhouse` | `boards-api.greenhouse.io/v1/boards/{token}/jobs` | Listed without content; `/jobs/{id}` is fetched only for postings that pass the filters |
+| `greenhouse` | `boards-api.greenhouse.io/v1/boards/{token}/jobs` | Listed without content; `/jobs/{id}` is fetched only for postings that pass the filters and are not already stored with a JD |
 | `lever` | `api.lever.co/v0/postings/{token}?mode=json` | Uses the ISO `country` field and `categories.commitment` |
 | `ashby` | `api.ashbyhq.com/posting-api/job-board/{token}` | Uses structured addresses; unlisted postings are skipped |
-| `workday` | `POST {host}/wday/cxs/{tenant}/{site}/jobs`, then `GET {host}/wday/cxs/{tenant}/{site}{externalPath}` | See the Workday notes below |
 
-Workday notes:
-- The token is `{host}/{tenant}/{site}`, for example
-  `nvidia.wd5.myworkdayjobs.com/nvidia/NVIDIAExternalCareerSite`.
-- The career site is searched for "intern" and "co-op", 20 results per page.
-  The search is fuzzy: "intern" also matches "International". Paging stops
-  after two consecutive pages with no intern-like title, or after 25 pages.
-- A detail page is fetched only when the title passes the filter and the listed
-  location is not clearly outside the US and Canada.
-- Job ids are `{tenant}:{jobReqId}`. Requisition numbers are unique only within
-  a tenant; a tenant's sites share them, so the same job posted on several of
-  its sites is merged.
-
-- **Registry.** `job_boards.json` is the committed fallback list of
-  `{provider, token, company}` rows. Each run adds the boards discovered from
-  SimplifyJobs and Stapply (below) to it. `discover_boards.py` refreshes
-  the fallback by hand and never removes rows, so a company can also be added
-  by hand.
+- **Registry.** There is no committed board list. Each run's `discover` step
+  builds it from the board URLs in SimplifyJobs and Stapply (below), keeping
+  the three polled providers.
 - **SimplifyJobs** (`job_boards/simplify.py`). Each run downloads the community
   `listings.json` of the SimplifyJobs internship and new-grad repositories, a
   few seconds of work. It is used three ways:
-  1. **Discovery.** Board URLs on the four polled platforms are added to the
+  1. **Discovery.** Board URLs on the three polled platforms are added to the
      run. For company pages that embed Greenhouse (`?gh_jid=`), the board token
      is guessed from the host or path and confirmed against the Greenhouse API.
   2. **Gap filling.** Active, in-scope listings that no other source collected
@@ -123,11 +105,11 @@ Workday notes:
   Eightfold (Microsoft, NVIDIA, Qualcomm), TikTok, ByteDance, Amazon, Google and
   Meta.
   - DuckDB reads only the US/Canada, non-stale, intern-like rows of
-    `all.parquet`, which takes a few minutes. `title_kind` then applies the
+    `all.parquet`, which takes a few minutes. `is_cs_internship` then applies the
     same scope as the board pollers.
-  - Rows from Greenhouse, Lever, Ashby and Workday are not emitted, because the
-    collector polls those platforms itself. Their URLs are used only to add
-    boards to this run.
+  - Rows from Greenhouse, Lever, Ashby and Workday are not emitted, because
+    those platforms are polled directly. Greenhouse, Lever and Ashby URLs are
+    used only to add boards to this run.
   - If the dataset cannot be read, the backfill is skipped with a warning and
     the campaign continues.
 - **Scope.** `job_boards/relevance.py` keeps a posting only if:
@@ -140,26 +122,22 @@ Workday notes:
   `cloud.location` (`resolve_location`, `parse_places`, `primary_location`).
   `location_text` is the display spelling, for example "Palo Alto, California,
   United States". See "Collector locations" below.
-- **Scheduling.** Boards are queued per API host:
-  - Each Workday pod (`wd1`, `wd3`, `wd5`, ...) gets one sequential worker,
-    with at least 0.3 s between requests. A pod hosts many tenants and
-    throttles them together.
-  - Greenhouse, Lever and Ashby each get `concurrency` workers.
-  - Each queue starts at a different board every hour. Boards cut off by the
-    deadline are therefore reached first on a later run.
-- **Rate limits.** A 429 pauses only the worker for that host. It cools down
-  for 30/60/120/300 s (or longer if `Retry-After` asks for it) and then retries
-  the same request. A 429 never fails a board. If the cooldown would pass the
-  stage deadline, the board is counted as `skipped_deadline`.
-- **Other failures.** A board that returns 404, 410 or 422 is counted as
-  `missing`; Workday returns 422 for a removed site. 5xx responses and
-  connection errors are retried after 2, 5 and 15 s; after that the board is
-  logged and counted as `failed`. None of these fail the campaign or mark it
-  partial. The board is polled again on the next run, and its jobs stay live
-  until the normal 14-day expiry.
+- **Scheduling.** Boards are queued per provider; Greenhouse, Lever and Ashby
+  each get `concurrency` workers. Each queue starts at a different board every
+  hour, so boards cut off by the deadline are reached first on a later run.
+- **Rate limits.** A 429 pauses only the worker for that provider. It cools
+  down for 5/10/20/30 s (or `Retry-After`, capped at 60 s) and then retries the
+  same request; each success relaxes the next cooldown one step. A 429 never
+  fails a board. If the cooldown would pass the stage deadline, the board is
+  counted as `skipped_deadline`.
+- **Other failures.** A board that returns 404 or 410 is counted as
+  `missing`. 5xx responses and connection errors are retried after 2, 5 and
+  15 s; after that the board is logged and counted as `failed`. None of these
+  fail the campaign or mark it partial. The board is polled again on the next
+  run, and its jobs stay until they are archived four months after
+  `created_at`.
 - **Configuration.** The `defaults.ats` block in `collection_plans.json` holds
-  `boards_path`, `concurrency`, `boards_budget_seconds` and
-  `simplify_detail_budget_seconds`.
+  `concurrency`, `boards_budget_seconds` and `simplify_detail_budget_seconds`.
 - **Run statistics.** The stage runs after LinkedIn detail hydration and before
   persistence. Its counters are added to `query_stats` with `ats_` and
   `stapply_` prefixes.
@@ -196,15 +174,11 @@ LinkedIn is capped at 60 results in pages of 10 because of its rate limits.
 ## Campaign lifecycle
 
 `cloud/campaign.py` separates provider collection from database
-mutation and records the selected sweep mode in each ingestion run:
+mutation:
 
 ```mermaid
 flowchart TD
-    A[Expand collection catalog] --> S{Durable completed-campaign count}
-    S -->|scheduled full sweep| B[Unbounded provider age]
-    S -->|scheduled recent sweep| R[Override hours_old]
-    B --> C[Concurrent source/page queries]
-    R --> C
+    A[Expand collection catalog] --> C[Concurrent source/page queries]
     C --> D[Per-query fingerprint filtering]
     D --> E[Cross-query best-record selection]
     E --> L[Hydrate deduplicated LinkedIn IDs]
@@ -216,11 +190,9 @@ flowchart TD
 ```
 
 The default catalog covers CA and US, the configured software/data/AI internship
-and co-op keyword groups, and the Indeed and LinkedIn sources. Sweep
-scheduling is durable in `ingestion_runs`: the first campaign is full, the next
-ones request only postings from the previous `recent_hours` (48), and every
-`full_sweep_every`-th (30th) campaign is full again. `recent_hours` and `full_sweep_every` are configurable; process restarts
-do not reset the sequence.
+and co-op keyword groups, and the Indeed and LinkedIn sources. Every campaign
+requests only postings from the previous `recent_hours` (48); there is no
+periodic full sweep.
 
 Each catalog definition is executed once per source. A query is paged until the configured maximum result count is reached, JobSpy returns no jobs, no new fingerprints are found, or the query reaches terminal retry failure.
 
@@ -261,8 +233,8 @@ LinkedIn search and detail HTTP requests share a process-wide controller in
   cooldown is a single half-open probe: success closes the circuit; a failed
   probe reopens it.
 
-LinkedIn keyword queries are serialized outside the campaign's global semaphore,
-so queued LinkedIn work cannot occupy all slots while Indeed is collecting.
+LinkedIn and Indeed queries share the campaign's semaphore; the shared
+controller above paces LinkedIn requests across them.
 **A LinkedIn rate limit never abandons work.** When the controller raises
 `LinkedInRateLimitException` (its circuit is open), the campaign:
 - waits out the cooldown (`retry_after`, bounded to 60–600 seconds) and retries
@@ -308,15 +280,14 @@ strategy, not resumable page-level crawling.
 
 ## Persistence handoff
 
-The campaign creates one ingestion run after provider collection, converts every
+After provider collection the campaign converts every
 `NormalizedJob` into `CanonicalJobInput`, and writes in batches. Valid structured
 source salary is part of that canonical input. All source records are therefore
 available to deduplication before description-based enrichment.
 
 At the start of each ingest transaction, one SQL statement finds the incoming
 sources already stored. A known source is skipped unless it now brings a JD its
-job lacks; a skipped source and its job only get `last_seen_at` moved forward
-(`updated_at` is untouched). New sources, and known ones that backfill a JD,
+job lacks; a skipped source and its job are not written at all. New sources, and known ones that backfill a JD,
 continue through source-fingerprint and dedupe-block advisory locks.
 
 The `Public job feed` workflow is the operational entry point for collection and publication. The desktop consumes the published feed; it does not run JobSpy.
@@ -410,7 +381,6 @@ A successful salary extraction is `complete`, and a definitive miss is
   real card normalization, shared AIMD pacing, Retry-After/backoff, and circuit probes.
 - `cloud/tests/planning/test_collection_catalog.py`: catalog expansion and source overrides.
 - `cloud/tests/sources/test_jobspy_stage.py`: LinkedIn cache/hydration and retry isolation.
-- `cloud/tests/planning/test_sweep.py`: sweep cadence.
 - `cloud/tests/test_campaign.py`: campaign result payload.
 - `cloud/tests/storage/test_job_ingestion_repository.py`: persistence and identity behavior.
 - `cloud/tests/pipeline/test_salary_enrichment.py`: signal gating, content-hash state, and

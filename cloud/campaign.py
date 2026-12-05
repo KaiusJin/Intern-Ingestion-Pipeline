@@ -16,7 +16,7 @@ from cloud.ops.monitor import build_source_monitor, source_group
 from cloud.pipeline.ingest import run_ingestion_pipeline
 from cloud.sources.job_boards.details import fetch_descriptions
 from cloud.sources.job_boards.simplify import SimplifyListing, gap_fill_jobs
-from cloud.storage.jobs import DedupeTimings, JobIngestionRepository, RunStatus
+from cloud.storage.jobs import DedupeTimings
 from ingestion_domain.db import Database
 from ingestion_domain.normalized_job import NormalizedJob
 
@@ -105,8 +105,6 @@ def simplify_gap_fill(
 async def persist_collection(
     database: Database,
     *,
-    campaign: str,
-    sweep_number: int,
     normalized_jobs: list[NormalizedJob],
     failures: list[str],
     query_stats: dict[str, int],
@@ -116,106 +114,50 @@ async def persist_collection(
     hard_failures: list[str] | None = None,
 ) -> CampaignResult:
     """Persist, dedupe and enrich collected records, then build the campaign result."""
-    hard_failures = list(hard_failures or [])
-    repository: JobIngestionRepository | None = None
-    run_id = None
-    counts: Counter[str] = Counter()
+    timings = DedupeTimings()
+    persistence_started = time.monotonic()
     try:
-        repository = JobIngestionRepository(database.pool)
-        run_id = await repository.start_run(campaign=campaign, sweep_number=sweep_number)
-        scraped_at = datetime.now(UTC)
-        timings = DedupeTimings()
-        dedupe_seconds: dict[str, float] = {}
-
-        def log_persistence(persisted: Counter[str]) -> None:
-            elapsed = time.monotonic() - persistence_started
-            dedupe_seconds.update(timings.summary(elapsed))
-            log(
-                f"Dedupe stage complete in {elapsed:.1f}s: created={persisted['created']}, "
-                f"merged={persisted['merged']}, updated={persisted['updated']}, "
-                f"unchanged={persisted['unchanged']}"
-            )
-            log(f"Dedupe timing (seconds): {json.dumps(dedupe_seconds)}")
-
-        persistence_started = time.monotonic()
         pipeline = await run_ingestion_pipeline(
             pool=database.pool,
             jobs=normalized_jobs,
-            scraped_at=scraped_at,
+            scraped_at=datetime.now(UTC),
             batch_size=batch_size,
-            outcomes=counts,
             timings=timings,
-            after_persist=log_persistence,
         )
-
-        # Stages 3 and 4: deterministic post-deduplication enrichment
-        salary = pipeline.salary
-        log(
-            f"Salary stages complete: source={salary.structured}, "
-            f"regex={salary.regex}, not_found={salary.not_found}"
-        )
-
-        term = pipeline.recruiting_term
-        log(
-            f"Recruiting term stages complete: regex={term.regex}, not_found={term.not_found}"
-        )
-
-        duration = time.monotonic() - start_time
-        result_status = (
-            "failed" if failures and not normalized_jobs else "partial" if failures else "success"
-        )
-        await repository.finish_run(
-            run_id,
-            status={
-                "failed": RunStatus.FAILED,
-                "partial": RunStatus.PARTIAL,
-                "success": RunStatus.COMPLETE,
-            }[result_status],
-        )
-        result = CampaignResult(
-            completed_at=datetime.now(UTC),
-            duration_seconds=duration,
-            status=result_status,
-            unique_jobs_collected=len(normalized_jobs),
-            dedupe_seconds=dedupe_seconds,
-            database_stats={
-                "created": counts["created"],
-                "merged": counts["merged"],
-                "updated": counts["updated"],
-                "unchanged": counts["unchanged"],
-            },
-            salary_stats={
-                "structured": salary.structured,
-                "regex": salary.regex,
-                "not_found": salary.not_found,
-            },
-            recruiting_term_stats={
-                "regex": term.regex,
-                "not_found": term.not_found,
-            },
-            query_stats=query_stats,
-            failures=tuple(failures),
-            hard_failures=tuple(hard_failures),
-            monitor={
-                **monitor,
-                "sources": {
-                    **monitor.get("sources", {}),
-                    **{
-                        source: {**monitor.get("sources", {}).get(source, {}), "final_jobs": n}
-                        for source, n in Counter(
-                            source_group(job) for job in normalized_jobs
-                        ).items()
-                    },
-                },
-            },
-        )
-        log(f"Collection campaign finished in {duration:.1f}s")
-        return result
     except Exception as error:
-        if repository is not None and run_id is not None:
-            # Batches already committed count as a finished (partial) sweep.
-            await repository.finish_run(
-                run_id, status=RunStatus.PARTIAL if counts else RunStatus.FAILED
-            )
         log(f"Campaign encountered fatal error: {error}", level="ERROR")
         raise
+    outcomes, salary, term = pipeline["outcomes"], pipeline["salary"], pipeline["recruiting_term"]
+    dedupe_seconds = timings.summary(time.monotonic() - persistence_started)
+    log(
+        f"Dedupe stage complete in {dedupe_seconds['total']:.1f}s: "
+        + ", ".join(f"{key}={value}" for key, value in outcomes.items())
+    )
+    log(f"Dedupe timing (seconds): {json.dumps(dedupe_seconds)}")
+    log(
+        f"Salary stages complete: source={salary['structured']}, "
+        f"regex={salary['regex']}, not_found={salary['not_found']}"
+    )
+    log(f"Recruiting term stages complete: regex={term['regex']}, not_found={term['not_found']}")
+
+    duration = time.monotonic() - start_time
+    status = "failed" if failures and not normalized_jobs else "partial" if failures else "success"
+    final_jobs = Counter(source_group(job) for job in normalized_jobs)
+    sources = dict(monitor.get("sources", {}))
+    for source, count in final_jobs.items():
+        sources[source] = {**sources.get(source, {}), "final_jobs": count}
+    log(f"Collection campaign finished in {duration:.1f}s")
+    return CampaignResult(
+        completed_at=datetime.now(UTC),
+        duration_seconds=duration,
+        status=status,
+        unique_jobs_collected=len(normalized_jobs),
+        dedupe_seconds=dedupe_seconds,
+        database_stats=outcomes,
+        salary_stats=salary,
+        recruiting_term_stats=term,
+        query_stats=query_stats,
+        failures=tuple(failures),
+        hard_failures=tuple(hard_failures or ()),
+        monitor={**monitor, "sources": sources},
+    )

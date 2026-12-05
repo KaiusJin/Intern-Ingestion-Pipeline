@@ -32,11 +32,9 @@ def sample_row() -> dict:
             "company": "Example Co",
             "location": "Toronto, ON, Canada",
             "date_posted": date(2026, 8, 24),
-            "salary_source": "direct_data",
             "interval": "hourly",
             "min_amount": 25.0,
             "max_amount": 32.0,
-            "currency": "CAD",
         }
     )
     return row
@@ -90,7 +88,6 @@ def test_normalize_jobspy_record() -> None:
     )
     assert job.date_posted == date(2026, 8, 24)
     assert job.salary is not None
-    assert job.salary.currency == "CAD"
     assert job.salary.minimum == 25.0
 
 
@@ -151,7 +148,6 @@ def test_linkedin_detail_merge_preserves_current_card_metadata() -> None:
     assert merged.title == "Current title"
     assert merged.description == "Cached full job description"
     assert merged.direct_url == "https://apply.example/jobs/123"
-    assert merged.raw == {}
 
 
 def test_linkedin_detail_merge_cleans_job_type_enums_for_snapshot_payload() -> None:
@@ -166,7 +162,7 @@ def test_linkedin_detail_merge_cleans_job_type_enums_for_snapshot_payload() -> N
 
     assert merged.description == "Updated description"
     assert merged.direct_url == "https://apply.example/1"
-    json.dumps(merged.raw)
+    json.dumps(merged.model_dump(mode="json"))
 
 
 def test_default_dispatch_only_calls_indeed_and_linkedin(monkeypatch) -> None:

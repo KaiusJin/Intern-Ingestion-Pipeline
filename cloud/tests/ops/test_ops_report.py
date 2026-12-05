@@ -64,7 +64,7 @@ REPORT = {
         "jobs_closed_this_run": 25,
         "jobs_archived_this_run": 40,
         "jobs_archived_total": 300,
-        "sources": {"indeed": {"live_jobs": 3000, "seen_this_run": 2500, "new_this_run": 90}},
+        "sources": {"indeed": {"live_jobs": 3000, "new_this_run": 90}},
         "breakdowns": {"opportunity_type": {"internship": 5000, "co_op": 700, "new_grad": 300}},
     },
     "failures": ["us-swe:linkedin:LinkedInRateLimitException: 429"],
@@ -98,7 +98,7 @@ def test_markdown_lists_sources_database_types_and_failures():
     assert "Job collection: partial" in text
     assert "6000 live jobs (130 new, 900 updated, 40 archived this run, 300 in archive)" in text
     assert "| indeed | 2500 | 2500 | 12% |" in text
-    assert "| indeed | 3000 | 2500 | 90 |" in text
+    assert "| indeed | 3000 | 90 |" in text
     assert "| workday | 40 | 20 | 50% |" in text
     assert "LinkedInRateLimitException" in text
     assert "ops/logs/123-2.log" in text
@@ -190,7 +190,7 @@ class FakeDb:
     ANSWERS = [
         ("count(*) FILTER (WHERE j.source_count > 1)", [(100, 12)]),
         ("j.created_at >= %s),", [(7, 30)]),
-        ("FROM job_sources s", [("indeed", 50, 40, 5), ("greenhouse", 45, 45, 2)]),
+        ("FROM job_sources s", [("indeed", 50, 5), ("greenhouse", 45, 2)]),
         ("unnest(j.job_subcategories)", [("backend", 20)]),
         ("length(j.description)", [(3, 4, 20, 1, 2)]),
         ("pg_total_relation_size", [("jobs", 50_000_000), ("job_sources", 9_000_000)]),
@@ -228,7 +228,7 @@ def test_collect_db_stats_shapes_the_report():
     assert stats["jobs_live"] == 100
     assert stats["jobs_multi_source"] == 12
     assert (stats["jobs_new_this_run"], stats["jobs_updated_this_run"]) == (7, 30)
-    assert stats["sources"]["indeed"] == {"live_jobs": 50, "seen_this_run": 40, "new_this_run": 5}
+    assert stats["sources"]["indeed"] == {"live_jobs": 50, "new_this_run": 5}
     assert stats["breakdowns"]["subcategory_top"] == {"backend": 20}
     assert stats["quality"]["with_salary"] == 20
     assert stats["database_bytes"] == 80_000_000

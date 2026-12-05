@@ -269,10 +269,9 @@ function bars(title, counts) {
 function shardInfo(name, s) {
   const st = s.stats || {};
   const kind = s.kind || name.split("-")[0];
-  // Some stored reports carry only the deadline reason.
-  const boardsSkipped = st.ats_boards_skipped ?? st.ats_boards_skipped_deadline;
+  const boardsSkipped = st.ats_boards_skipped;
   const waits = sum(st.ats_rate_limited, st.linkedin_rate_limit_waits, st.linkedin_detail_rate_limit_waits,
-    st.linkedin_retry_detail_rate_limit_waits, st.indeed_rate_limit_waits);
+    st.linkedin_retry_detail_rate_limit_waits);
   const skipped = sum(boardsSkipped, st.linkedin_unfinished, st.linkedin_detail_unfinished,
     st.linkedin_retry_detail_unfinished, st.skipped);
   const failedPages = sum(st.ats_boards_failed, st.failed, st.linkedin_detail_failed, st.linkedin_retry_detail_failed,
@@ -294,7 +293,7 @@ function shardInfo(name, s) {
     work.push(`queries ${num(st.succeeded)} ok` + (st.failed ? ` · <span class="warn">${num(st.failed)} failed</span>` : "") +
       (st.skipped ? ` · ${num(st.skipped)} skipped` : "") + (st.retried ? ` · ${num(st.retried)} retried` : ""));
   }
-  if (st.linkedin_discarded_seen) work.push(`${num(st.linkedin_discarded_seen)} already seen (24 h)`);
+  if (st.linkedin_discarded_seen) work.push(`${num(st.linkedin_discarded_seen)} already stored with a JD`);
   const jd = (p) => st[`${p}_fetched`] != null ? `JD ${num(st[`${p}_fetched`])} fetched` +
     (st[`${p}_failed`] ? ` · <span class="warn">${num(st[`${p}_failed`])} failed</span>` : "") +
     (st[`${p}_unfinished`] ? ` · <span class="warn">${num(st[`${p}_unfinished`])} unfinished</span>` : "") : null;
@@ -354,12 +353,11 @@ function renderBanner(r, row) {
   const headline = failed ? "Run failed" : errors ? `Published, but ${errors} problem${errors > 1 ? "s need" : " needs"} attention`
     : warns ? `Published with ${warns} warning${warns > 1 ? "s" : ""}` : "Healthy run";
   const run = r.run || { url: row.run_url, log_key: row.log_key };
-  const q = r.query_stats || {};
   $("banner").className = `banner ${level}`;
   $("banner").innerHTML = `<span class="big">${esc(headline)}</span>` +
     `<span class="muted">finished ${esc(when(row.at))} · GitHub status <b>${esc(row.status)}</b> · ran ${dur(row.duration_s ?? r.duration_seconds)}` +
     (row.publish_s && row.publish_s !== row.duration_s ? ` (publish ${dur(row.publish_s)})` : "") +
-    (q.sweep_number ? ` · sweep #${num(q.sweep_number)} (${q.full_sweep ? "full" : `last ${q.recent_hours} h`})` : "") + `</span>` +
+    `</span>` +
     (r.error || row.error ? `<span class="err">${esc(r.error || row.error)}</span>` : "") +
     `<span class="links">${[
       run.url && `<a href="${esc(run.url)}" rel="noreferrer">GitHub run</a>`,
@@ -374,7 +372,7 @@ function renderOverview(r, row, prev) {
   const size = db.database_bytes ?? row.db_bytes;
   const tiles = [
     ["Live jobs in table", db.jobs_live ?? row.db_live, delta(db.jobs_live ?? row.db_live, prevDb.db_live)],
-    ["New this run", db.jobs_new_this_run ?? row.db_new ?? row.created, delta(db.jobs_new_this_run ?? row.db_new, prevDb.db_new)],
+    ["New this run", db.jobs_new_this_run ?? row.db_new, delta(db.jobs_new_this_run ?? row.db_new, prevDb.db_new)],
     ["Updated this run", db.jobs_updated_this_run, ""],
     ["Archived this run", db.jobs_archived_this_run ?? row.db_archived, `<div class="delta">${num(db.jobs_archived_total)} in archive · ${num(db.jobs_archive_next_7_days)} due in 7 d</div>`],
     ["Feed jobs", r.feed?.snapshot_jobs ?? row.feed_jobs, r.feed?.version != null ? `<div class="delta">feed v${num(r.feed.version)}</div>` : ""],
@@ -389,7 +387,7 @@ function renderOverview(r, row, prev) {
   $("checks").innerHTML = checks.length ? checks.map((c) =>
     `<li>${pill(c.level, c.level)} ${esc(c.message)}` +
     (c.detail?.length ? `<details${c.level === "error" ? " open" : ""}><summary>${c.detail.length} details</summary><ul class="detail">${c.detail.slice(0, 50).map((d) => `<li>${esc(d)}</li>`).join("")}</ul></details>` : "") +
-    `</li>`).join("") : `<li>${r.checks ? pill("ok", "ok") + " No problems found." : '<span class="muted">This run predates automatic checks.</span>'}</li>`;
+    `</li>`).join("") : `<li>${pill("ok", "ok")} No problems found.</li>`;
 
   const step = (k, v, extra = "") => `<div class="step">${k}<br><b>${num(v)}</b>${extra}</div>`;
   const arrow = '<span class="arrow">→</span>';
@@ -400,7 +398,7 @@ function renderOverview(r, row, prev) {
     arrow,
     step("Live in table", db.jobs_live, `<br><span class="muted">${num(db.jobs_multi_source)} from 2+ sources</span>`),
     arrow,
-    step("Archived (>4 months)", r.archived_jobs ?? db.jobs_archived_this_run),
+    step("Archived (>4 months)", db.jobs_archived_this_run),
     arrow,
     step("Published to feed", r.feed?.snapshot_jobs),
   ].join("");
@@ -423,7 +421,7 @@ function renderOverview(r, row, prev) {
   $("sourceSummary").querySelectorAll("a[data-kind]").forEach((a) => a.addEventListener("click", (e) => {
     e.preventDefault(); $("shardKind").value = a.dataset.kind; setTab("sources");
   }));
-  if (!gs.length) $("sourceSummary").innerHTML = '<tbody><tr><td class="muted">This run predates per-step statistics; see the Sources tab.</td></tr></tbody>';
+  if (!gs.length) $("sourceSummary").innerHTML = '<tbody><tr><td class="muted">No per-step statistics in this report.</td></tr></tbody>';
 
   const sal = r.salary_stats || {}, term = r.recruiting_term_stats || {}, dd = r.dedupe_seconds || {}, q = r.query_stats || {};
   const rows = [
@@ -448,7 +446,7 @@ function renderSources(r) {
   const logs = current?.logs;
   const logFor = (name) => (logs?.jobs || []).find((j) => slug(j.name) === slug(name));
   const shown = rows.filter((x) => (!$("shardKind").value || x.kind === $("shardKind").value) && (!$("shardProblems").checked || x.level !== "ok"));
-  $("shardNote").textContent = rows.length ? `${rows.filter((x) => x.level !== "ok").length} of ${rows.length} steps need a look` : "This run predates per-step statistics.";
+  $("shardNote").textContent = rows.length ? `${rows.filter((x) => x.level !== "ok").length} of ${rows.length} steps need a look` : "No per-step statistics in this report.";
   table($("shards"), [["Step"], ["Status"], ["Jobs", 1], ["Run time", 1], ["429 waits", 1], ["Work done", "wrap"], ["Failures"], ["Log"]],
     shown.map((x) => {
       const share = x.s.budget_seconds ? Math.min(1, (x.s.seconds || 0) / x.s.budget_seconds) : null;
@@ -465,11 +463,11 @@ function renderSources(r) {
     e.preventDefault(); setTab("logs"); openLog((logs.jobs || []).find((j) => j.key === a.dataset.log));
   }));
 
-  const collectors = Object.entries(monitor.sources || {}).sort((a, b) => (b[1].final_jobs ?? b[1].jobs ?? 0) - (a[1].final_jobs ?? a[1].jobs ?? 0));
+  const collectors = Object.entries(monitor.sources || {}).sort((a, b) => (b[1].final_jobs ?? 0) - (a[1].final_jobs ?? 0));
   table($("collectors"), [["Collector"], ["Collected", 1], ["After gap fill", 1], ["Simplify covered", 1], ["Recall", 1]],
     collectors.map(([name, s]) => [esc(name), num(s.jobs), num(s.final_jobs), num(s.simplify_covered), pct(s.simplify_recall)]));
-  table($("dbSources"), [["Source"], ["Live jobs", 1], ["Seen this run", 1], ["New this run", 1]],
-    Object.entries(db.sources || {}).map(([name, s]) => [esc(name), num(s.live_jobs), num(s.seen_this_run), num(s.new_this_run)]));
+  table($("dbSources"), [["Source"], ["Live jobs", 1], ["New this run", 1]],
+    Object.entries(db.sources || {}).map(([name, s]) => [esc(name), num(s.live_jobs), num(s.new_this_run)]));
 
   const providers = [...new Set(Object.keys(q).map((k) => (k.match(/^ats_(.+)_postings_listed$/) || [])[1]).filter(Boolean))];
   table($("providers"), [["Provider"], ["Postings scanned", 1], ["Kept (in scope)", 1], ["Kept share", 1]],
@@ -616,7 +614,7 @@ function renderTrends() {
   const runs = [...runHistory].reverse().filter((r) => r.at);
   const mark = runHistory[selected]?.at;
   chart($("liveChart"), $("liveLegend"), runs, (r) => ({ live: r.db_live, feed: r.feed_jobs }), mark, { keys: ["live", "feed"] });
-  chart($("newChart"), $("newLegend"), runs, (r) => ({ new: r.db_new ?? r.created, archived: r.db_archived }), mark, { keys: ["new", "archived"] });
+  chart($("newChart"), $("newLegend"), runs, (r) => ({ new: r.db_new, archived: r.db_archived }), mark, { keys: ["new", "archived"] });
   chart($("sourceChart"), $("sourceLegend"), runs, (r) => r.sources, mark);
   chart($("skipChart"), $("skipLegend"), runs, (r) => ({ "boards never polled": r.ats_boards_skipped, "429 responses": r.rate_limited }), mark,
     { keys: ["boards never polled", "429 responses"] });
@@ -630,7 +628,7 @@ function renderHistory() {
   table($("history"), [["Finished"], ["Status"], ["Checks"], ["Live", 1], ["New", 1], ["Archived", 1], ["Feed", 1], ["Boards skipped", 1], ["Recall", 1], ["Time", 1], ["Links"]],
     runHistory.map((r) => [esc(when(r.at)), pill(["failed", "error"].includes(r.status) ? "error" : r.status === "partial" ? "warn" : "ok", r.status),
       r.checks_error == null ? '<span class="muted">–</span>' : (r.checks_error ? pill("error", `${r.checks_error} err`) + " " : "") + (r.checks_warn ? pill("warn", `${r.checks_warn} warn`) : r.checks_error ? "" : pill("ok", "ok")),
-      num(r.db_live), num(r.db_new ?? r.created), num(r.db_archived), num(r.feed_jobs),
+      num(r.db_live), num(r.db_new), num(r.db_archived), num(r.feed_jobs),
       r.ats_boards_skipped ? `<span class="err">${num(r.ats_boards_skipped)}</span>` : num(r.ats_boards_skipped), pct(r.recall), dur(r.duration_s),
       [r.run_url && `<a href="${esc(r.run_url)}" rel="noreferrer">run</a>`, r.log_key && `<a href="${esc(rel(r.log_key))}" download>log</a>`].filter(Boolean).join(" · ") || "–"]),
     { rowAttrs: (i) => `class="click${i === selected ? " selected" : ""}" data-i="${i}"` });

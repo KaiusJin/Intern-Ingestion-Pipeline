@@ -9,13 +9,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from workday_collector.boards import Board, board_from_url, merge_boards
-from workday_collector.domain.normalized_job import (
+from cloud.location import Location, parse_places, primary_location
+from cloud.sources.job_boards.relevance import is_cs_internship
+from ingestion_domain.normalized_job import (
     NormalizedJob,
     build_source_fingerprint,
 )
-from workday_collector.location import Location, parse_places, primary_location
-from workday_collector.relevance import title_kind
+from workday_collector.boards import Board, board_from_url, merge_boards
 
 LISTINGS = {
     "internships": "https://raw.githubusercontent.com/SimplifyJobs/Summer2026-Internships/dev/.github/scripts/listings.json",
@@ -50,7 +50,6 @@ class SimplifyListing:
     url: str
     locations: list[str]  # as SimplifyJobs writes them
     location: Location  # the first US/Canadian or Remote place
-    kind: str
     date_posted: int | None
     category: str | None
 
@@ -107,10 +106,10 @@ def parse_listings(
             if not title or not url:
                 continue
             category = row.get("category")
-            kind = title_kind(title, intern_hint=True)
-            if kind is None and str(category or "").casefold() in CS_CATEGORIES:
-                kind = "internship"
-            if kind is None:
+            in_scope = is_cs_internship(title, intern_hint=True) or (
+                str(category or "").casefold() in CS_CATEGORIES
+            )
+            if not in_scope:
                 stats["out_of_scope_title"] += 1
                 continue
             locations = [str(loc) for loc in row.get("locations") or []]
@@ -127,7 +126,6 @@ def parse_listings(
                     url=url,
                     locations=locations,
                     location=location,
-                    kind=kind,
                     date_posted=row.get("date_posted"),
                     category=category,
                 )
@@ -198,7 +196,7 @@ def gap_fill_jobs(
             company_name=listing.company or None,
             location=listing.location,
             date_posted=_posted(listing.date_posted),
-            raw={"via": "simplify"},
+            via="simplify",
         )
         jobs[job.source_fingerprint] = job
     return sorted(jobs.values(), key=lambda job: job.source_fingerprint)

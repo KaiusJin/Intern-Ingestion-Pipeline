@@ -66,11 +66,10 @@ postings whose Workday job ID it has not seen, and ships **only those new jobs**
 │   ├── console.py              # Timestamped stdout + local log file (append only)
 │   ├── boards.py               # Board registry & URL parser
 │   ├── providers.py            # Workday CXS API fetcher
-│   ├── relevance.py            # CS intern/co-op title + CA/US location filter
 │   ├── simplify.py             # SimplifyJobs board discovery and gap fill
-│   ├── stapply.py              # Stapply board discovery
-│   └── domain/                 # NormalizedJob, location, text normalization
-├── cloud/                      # GitHub Actions collector (see cloud/README.md)
+│   └── stapply.py              # Stapply board discovery
+├── cloud/                      # GitHub Actions collector (see cloud/README.md); Workday reuses
+│                               # cloud/location and the title filter in cloud/sources/job_boards/relevance.py
 ├── ingestion_domain/           # Contracts shared with the WeCanFindIntern app
 └── tests/
 ```
@@ -97,7 +96,7 @@ python -m workday_collector --out-dir data/workday --full   # new baseline: ship
 
 - A posting's identity is its Workday requisition ID (path suffix such as `_JR2027176`,
   else the listing's `bulletFields`, else the path), per board.
-- Only CS internship/co-op titles (`relevance.title_kind`) whose listed location may be
+- Only CS internship/co-op titles (`cloud.sources.job_boards.relevance.is_cs_internship`) whose listed location may be
   CA/US are candidates. Known candidates are skipped without a detail request; new ones
   are fetched, and recorded in `state/seen.json.gz` whether in scope or not.
 - A posting is recorded in the store only once the board's result is in this run's

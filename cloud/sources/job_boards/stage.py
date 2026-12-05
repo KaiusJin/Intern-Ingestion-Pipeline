@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from cloud.console import log
-from cloud.sources.job_boards import collect_ats_jobs, load_boards
+from cloud.sources.job_boards import collect_ats_jobs
 from cloud.sources.job_boards.boards import Board, merge_boards
+from cloud.sources.job_boards.providers import FETCHERS
 from cloud.sources.job_boards.providers import Scope as AtsScope
 from cloud.sources.job_boards.simplify import SimplifyListing, fetch_simplify
 from cloud.sources.job_boards.stapply import collect_stapply_jobs
@@ -19,7 +19,6 @@ from ingestion_domain.normalized_job import NormalizedJob
 
 def job_board_settings(defaults: dict[str, Any]) -> dict[str, Any]:
     settings = {
-        "boards_path": "job_boards.json",
         "concurrency": 8,
         "boards_budget_seconds": 900,
     }
@@ -35,12 +34,14 @@ class BoardDiscovery:
     stats: dict[str, int]
 
 
-async def discover_boards(
-    config_path: Path, settings: dict[str, Any]
-) -> BoardDiscovery:
-    """Local fallback registry (if present) + boards found in SimplifyJobs and Stapply."""
-    boards_path = config_path.parent / settings["boards_path"]
-    boards = load_boards(boards_path) if boards_path.exists() else []
+def _polled(boards: list[Board]) -> list[Board]:
+    """Boards this collector polls; Workday boards are polled on CSC."""
+    return [board for board in boards if board.provider in FETCHERS]
+
+
+async def discover_boards() -> BoardDiscovery:
+    """Boards found in SimplifyJobs and Stapply, plus Stapply's own jobs."""
+    boards: list[Board] = []
     stapply_jobs: list[NormalizedJob] = []
     stats: dict[str, int] = {}
     simplify_listings: list[SimplifyListing] = []
@@ -54,7 +55,7 @@ async def discover_boards(
         simplify_listings = simplify.listings
         stats.update({f"simplify_{k}": int(v) for k, v in simplify.stats.items()})
         known = len(boards)
-        boards = merge_boards(boards, simplify.boards)
+        boards = merge_boards(boards, _polled(simplify.boards))
         stats["ats_boards_from_simplify"] = len(boards) - known
         stats["simplify_seconds"] = round(time.monotonic() - simplify_started)
         log(
@@ -73,7 +74,7 @@ async def discover_boards(
         stapply_jobs = stapply.jobs
         stats.update({f"stapply_{k}": int(v) for k, v in stapply.stats.items()})
         known = len(boards)
-        boards = merge_boards(boards, stapply.boards)
+        boards = merge_boards(boards, _polled(stapply.boards))
         stats["ats_boards_from_stapply"] = len(boards) - known
         stats["stapply_seconds"] = round(time.monotonic() - stapply_started)
         log(

@@ -7,8 +7,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from cloud.location import SCOPE_COUNTRIES
 from workday_collector.boards import Board, board_from_url, merge_boards
-from workday_collector.location import SCOPE_COUNTRIES
 
 STAPPLY_PARQUET = "https://stapply.ai/data/jobs.parquet"
 _INTERN_SQL = (

@@ -6,12 +6,11 @@ Each case comes from the SimplifyJobs listings or from LinkedIn/ATS formats.
 import pytest
 
 from cloud import location as cloud_location
-from workday_collector import location as workday_location
 
 
-@pytest.fixture(params=[cloud_location, workday_location], ids=["cloud", "workday"])
-def loc(request):
-    return request.param
+@pytest.fixture
+def loc():
+    return cloud_location
 
 
 @pytest.mark.parametrize(

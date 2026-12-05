@@ -5,7 +5,7 @@ employer's URL. This module resolves that URL to a description:
 
 1. Known ATS posting APIs (all public, no auth):
    Greenhouse (including pages that embed it via ``?gh_jid=``), Lever, Ashby,
-   Workday (CXS), SmartRecruiters, Workable and BambooHR.
+   SmartRecruiters, Workable and BambooHR. Workday listings are filled on CSC.
 2. Otherwise the page's schema.org ``JobPosting`` JSON-LD, which career sites
    publish for Google for Jobs (iCIMS, Eightfold, many custom sites).
 
@@ -42,16 +42,6 @@ _GREENHOUSE = re.compile(
 )
 _LEVER = re.compile(r"jobs\.(eu\.)?lever\.co/([^/?#]+)/([0-9a-f-]{36})", re.I)
 _ASHBY = re.compile(r"jobs\.ashbyhq\.com/([^/?#]+)/([0-9a-f-]{36})", re.I)
-_WORKDAY = re.compile(
-    r"https?://([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[a-z]{2}/)?([^/?#]+)"
-    r"(/job/[^?#]+)",
-    re.I,
-)
-_WORKDAY_SITE = re.compile(
-    r"https?://(wd\d+)\.myworkdaysite\.com/(?:[a-z]{2}-[a-z]{2}/)?recruiting/([^/?#]+)/"
-    r"([^/?#]+)(/job/[^?#]+)",
-    re.I,
-)
 _SMARTRECRUITERS = re.compile(r"jobs\.smartrecruiters\.com/([^/?#]+)/(\d+)", re.I)
 _WORKABLE = re.compile(r"apply\.workable\.com/([^/?#]+)/j/([A-Za-z0-9]+)", re.I)
 _BAMBOO = re.compile(r"https?://([a-z0-9-]+)\.bamboohr\.com/careers/(\d+)", re.I)
@@ -152,11 +142,6 @@ class _AshbyBoards:
         return _markdown(cached.get(posting))
 
 
-def _workday(http: Http, host: str, tenant: str, site: str, path: str) -> str | None:
-    data = _json(http, f"https://{host}/wday/cxs/{tenant}/{site}{path}")
-    return _markdown(((data or {}).get("jobPostingInfo") or {}).get("jobDescription"))
-
-
 def _smartrecruiters(http: Http, company: str, posting: str) -> str | None:
     data = _json(http, f"https://api.smartrecruiters.com/v1/companies/{company}/postings/{posting}")
     sections = ((data or {}).get("jobAd") or {}).get("sections") or {}
@@ -232,12 +217,6 @@ def resolve(url: str) -> tuple[str, Callable[[Http, _AshbyBoards], str | None]]:
         return "lever", lambda http, _: _lever(http, m[1], m[2], m[3])
     if m := _ASHBY.search(url):
         return "ashby", lambda http, ashby: ashby.description(http, m[1], m[2])
-    if m := _WORKDAY.match(url):
-        host = f"{m[1]}.{m[2]}.myworkdayjobs.com"
-        return "workday", lambda http, _: _workday(http, host, m[1], m[3], m[4])
-    if m := _WORKDAY_SITE.match(url):
-        host = f"{m[1]}.myworkdaysite.com"
-        return "workday", lambda http, _: _workday(http, host, m[2], m[3], m[4])
     if m := _SMARTRECRUITERS.search(url):
         return "smartrecruiters", lambda http, _: _smartrecruiters(http, m[1], m[2])
     if m := _WORKABLE.search(url):
@@ -282,8 +261,6 @@ def fetch_descriptions(
         for url in host_urls:
             method, fetcher = resolve(url)
             if clock() > deadline:
-                with lock:
-                    stats["skipped_deadline"] += 1
                 continue
             wait = last + MIN_HOST_INTERVAL_SECONDS - clock()
             if wait > 0:

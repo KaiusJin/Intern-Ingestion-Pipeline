@@ -42,17 +42,15 @@ The source lives in separate `cloud/sources/jobspy/linkedin/` and `cloud/sources
 | `location_city` / `location_state` / `location_country` | Indeed's structured location fields, parsed by `cloud.location.resolve_location()` |
 | `date_posted` | Source posted date |
 | `work_mode` | The work mode Indeed's attributes state (`remote`, `hybrid`, `onsite`); empty for LinkedIn |
-| `salary_source` | Provider salary origin |
 | `interval` | Salary interval |
 | `min_amount` / `max_amount` | Salary bounds |
-| `currency` | Salary currency |
 | `description` | Job description |
 
 JobSpy may return zero rows and zero columns for an empty search. `stabilize_jobspy_frame()` adds the full column set and preserves the same output contract for empty and non-empty runs.
 
 ## Project boundary
 
-`NormalizedJob` in `cloud/sources/jobspy/adapter.py` is the project boundary. It converts provider rows into typed fields while keeping a cleaned raw dictionary for diagnostics. Downstream code uses `NormalizedJob` and `CanonicalJobInput`, never a provider DataFrame.
+`NormalizedJob` in `cloud/sources/jobspy/adapter.py` is the project boundary. It converts provider rows into typed fields. Downstream code uses `NormalizedJob` and `CanonicalJobInput`, never a provider DataFrame.
 
 Source fields are asymmetric by design. Missing company metadata, salary, skills, descriptions, or IDs are valid provider outcomes. The adapter uses `None`/empty lists rather than inventing values. Flattened source strings are split only where the internal contract needs a list.
 
@@ -69,13 +67,12 @@ This distinction is used by the campaign retry policy.
 ## Query constraints
 
 `JobSpyQuery` carries only what the campaign sets: sources, search term,
-location, distance, result count, Indeed country, description format, the
-LinkedIn description flag, offset, `hours_old` and verbosity. Every source gets
+location, distance, result count, Indeed country, description format, offset, `hours_old` and verbosity. Every source gets
 the same query shape. The posting-age window (`hours_old`) is the only search
 filter either board receives.
 
-The delivered catalog enables LinkedIn descriptions, but the campaign forces
-the list phase to `linkedin_fetch_description=false`. It first deduplicates Job
+LinkedIn search returns list cards only; the scraper never fetches a detail
+page. The campaign first deduplicates Job
 IDs across keyword queries and drops every ID the database already holds with
 a JD, then uses `LinkedIn.get_job_details()` once per remaining ID. This keeps
 the stable JobSpy DataFrame contract while avoiding duplicate detail calls.
@@ -89,7 +86,7 @@ When upgrading JobSpy:
 3. Update `JOBSPY_COLUMNS` and this table.
 4. Run adapter, normalization, and route tests.
 5. Inspect a cloud workflow run for source/query failures.
-6. Verify raw snapshots, normalized records, PostgreSQL ingest, and public feed output separately.
+6. Verify normalized records, PostgreSQL ingest, and public feed output separately.
 
 The upgrade is complete only when the vendored source version/commit, adapter
 column contract, normalization tests, cloud collection, database ingest, and

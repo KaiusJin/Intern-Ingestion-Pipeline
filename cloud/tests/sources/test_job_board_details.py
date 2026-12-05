@@ -38,14 +38,8 @@ def test_greenhouse_and_embedded_greenhouse():
     assert calls[-1] == waymo  # tried the host-derived tokens until one matched
 
 
-def test_workday_lever_ashby_smartrecruiters_workable_bamboo():
+def test_lever_ashby_smartrecruiters_workable_bamboo():
     cases = [
-        (
-            "https://acme.wd5.myworkdayjobs.com/en-US/External/job/Toronto/SWE-Intern_R1",
-            "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/External/job/Toronto/SWE-Intern_R1",
-            {"jobPostingInfo": {"jobDescription": LONG}},
-            "workday",
-        ),
         (
             "https://jobs.lever.co/acme/11111111-2222-3333-4444-555555555555",
             "https://api.lever.co/v0/postings/acme/11111111-2222-3333-4444-555555555555",
@@ -119,4 +113,4 @@ def test_fetch_descriptions_counts_and_respects_budget(monkeypatch):
     expired = details.fetch_descriptions(
         [ok], budget_seconds=-1, http_factory=lambda: FakeHttp(routes)
     )
-    assert expired.descriptions == {} and expired.stats["skipped_deadline"] == 1
+    assert expired.descriptions == {} and expired.stats["found"] == 0

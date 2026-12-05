@@ -25,7 +25,6 @@ def job(fingerprint: str, source: str = "indeed", description: str | None = None
         source_url=f"https://example.com/{fingerprint}",
         title="Software Engineer Intern",
         description=description,
-        raw={},
     )
 
 

@@ -9,13 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from markdownify import markdownify
 
-from workday_collector.boards import Board
-from workday_collector.domain.normalized_job import (
-    NormalizedJob,
-    WorkMode,
-    build_source_fingerprint,
-)
-from workday_collector.location import (
+from cloud.location import (
     Location,
     country_from_field,
     in_scope,
@@ -24,7 +18,14 @@ from workday_collector.location import (
     remote_location,
     resolve_location,
 )
-from workday_collector.relevance import INTERN_TITLE, title_kind
+from cloud.sources.job_boards.relevance import INTERN_TITLE, is_cs_internship
+from cloud.sources.work_mode import source_work_mode
+from ingestion_domain.normalized_job import (
+    NormalizedJob,
+    WorkMode,
+    build_source_fingerprint,
+)
+from workday_collector.boards import Board
 from workday_collector.seen import posting_id
 from workday_collector.throttle import (
     BoardFetchError,
@@ -33,7 +34,6 @@ from workday_collector.throttle import (
     RateLimitedError,
     RunAbortedError,
 )
-from workday_collector.work_mode import source_work_mode
 
 if TYPE_CHECKING:
     from workday_collector.seen import SeenStore
@@ -234,7 +234,7 @@ def fetch_workday(
     tenant = board.token.split("/")[1]
     for path, posting in candidates.items():
         title = posting.get("title") or ""
-        if title_kind(title) is None:
+        if not is_cs_internship(title):
             continue
         listed_location = posting.get("locationsText") or ""
         if not _should_fetch_detail(listed_location):
@@ -262,7 +262,7 @@ def fetch_workday(
         if not info:
             continue
         full_title = info.get("title") or title
-        if title_kind(full_title) is None:
+        if not is_cs_internship(full_title):
             resolved.append((job_key, None))
             continue
         places = workday_places(info, listed_location)

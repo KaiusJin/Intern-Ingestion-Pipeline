@@ -9,7 +9,6 @@ from pydantic import BaseModel
 
 from ingestion_domain.location import Location
 from ingestion_domain.normalization import (
-    default_salary_currency,
     ensure_utc,
     hash_text,
     hourly_salary,
@@ -63,7 +62,6 @@ class CanonicalJobInput(BaseModel):
     salary: SalaryRange | None = None
     dedupe: DedupeKeys
     source: IngestionSource
-    first_seen_at: datetime
 
 
 def canonical_job_from_normalized(
@@ -83,7 +81,10 @@ def canonical_job_from_normalized(
     company_key = normalize_company(job.company_name)
     location = job.location
     work_mode = derive_work_mode(job)
-    description_hash = hash_text(job.description) if job.description else None
+    # The stored JD and its hash use the same normalized text, so an incoming
+    # posting compares hash to hash with the rows already in the database.
+    description = normalize_job_description(job.description)
+    description_hash = hash_text(description) if description else None
     canonical_direct_url = canonicalize_url(job.direct_url) if job.direct_url else None
     direct_url_hash = hash_text(canonical_direct_url) if canonical_direct_url else None
     date_sort = (
@@ -93,7 +94,7 @@ def canonical_job_from_normalized(
     block_company = company_key or f"unknown:{title_key}"
     block_key = hash_text(f"{block_company}|{location_key}")
 
-    salary = structured_salary_range(job.salary, country_code=location.country_code)
+    salary = structured_salary_range(job.salary)
 
     return CanonicalJobInput(
         title=job.title,
@@ -102,7 +103,7 @@ def canonical_job_from_normalized(
         work_mode=work_mode,
         date_posted=job.date_posted,
         published_sort_at=date_sort,
-        description=job.description,
+        description=description,
         salary=salary,
         dedupe=DedupeKeys(
             company_key=company_key,
@@ -119,16 +120,11 @@ def canonical_job_from_normalized(
             direct_url=canonical_direct_url,
             source_fingerprint=job.source_fingerprint,
         ),
-        first_seen_at=seen_at,
     )
 
 
-def structured_salary_range(
-    source_salary: Salary | None,
-    *,
-    country_code: str | None,
-) -> SalaryRange | None:
-    """Validate one provider-owned salary without treating JD guesses as structured data."""
+def structured_salary_range(source_salary: Salary | None) -> SalaryRange | None:
+    """Validate one provider-owned salary and convert it to an hourly range."""
 
     if (
         source_salary is None
@@ -136,42 +132,16 @@ def structured_salary_range(
         or (source_salary.minimum is None and source_salary.maximum is None)
     ):
         return None
-    if (source_salary.source or "").casefold() in {
-        "description",
-        "job_description",
-    }:
-        return None
     validated = validated_salary(
         interval=source_salary.interval,
         minimum=to_decimal(source_salary.minimum),
         maximum=to_decimal(source_salary.maximum),
-        currency=(
-            source_salary.currency or default_salary_currency(country_code)
-        ).upper(),
-        source=source_salary.source or "provider",
     )
     if validated is None:
         return None
     return SalaryRange(
         minimum=hourly_salary(validated.minimum, validated.interval),
         maximum=hourly_salary(validated.maximum, validated.interval),
-    )
-
-
-def normalize_canonical_job_description(job: CanonicalJobInput) -> CanonicalJobInput:
-    """Normalize the winning canonical JD after deduplication has completed."""
-
-    description = normalize_job_description(job.description)
-    description_hash = hash_text(description) if description else None
-    if description == job.description and description_hash == job.dedupe.description_hash:
-        return job
-    return job.model_copy(
-        update={
-            "description": description,
-            "dedupe": job.dedupe.model_copy(
-                update={"description_hash": description_hash}
-            ),
-        }
     )
 
 

@@ -42,12 +42,10 @@
   ],
   "defaults": {
     "recent_hours": 48,
-    "full_sweep_every": 30,
     "max_results_by_source": {"indeed": 1000, "linkedin": 60},
     "page_size_by_source": {"indeed": 1000, "linkedin": 10},
     "max_attempts": 3,
     "distance": 100,
-    "linkedin_fetch_description": true,
     "linkedin_detail_concurrency": 4,
     "linkedin_shard_budget_seconds": 2700,
     "linkedin_details_budget_seconds": 2700,

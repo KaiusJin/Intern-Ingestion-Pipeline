@@ -578,7 +578,7 @@ def test_gap_fill_retries_listing_whose_jd_failed(
 
 
 def _job(stub: Any) -> Any:
-    from workday_collector.domain.normalized_job import NormalizedJob
+    from ingestion_domain.normalized_job import NormalizedJob
 
     return NormalizedJob.model_validate(
         {

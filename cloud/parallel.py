@@ -2,9 +2,8 @@
 
 GitHub Actions runs each step as its own job (see ``.github/workflows/cloud-jobs.yml``):
 
-- ``plan``      reads the database once: sweep window and the LinkedIn and Greenhouse
-               IDs already stored with a JD (shards skip them); emits the
-               LinkedIn matrix.
+- ``plan``      reads the database once: the LinkedIn and Greenhouse IDs already
+               stored with a JD (shards skip them); emits the LinkedIn matrix.
 - ``discover``  merges the board registry with SimplifyJobs and Stapply and keeps the
                Stapply jobs.
 - ``collect``   one shard: ``indeed``, ``linkedin`` (one search term in one country)
@@ -55,7 +54,6 @@ from typing import Any
 from cloud.config import DEFAULT_PLAN_PATH
 from cloud.console import log
 from cloud.planning.collection_catalog import expand_collection_catalog
-from cloud.planning.sweep import collection_hours_window
 from cloud.sources.job_boards.boards import load_boards, save_boards
 from cloud.sources.job_boards.providers import Scope
 from cloud.sources.job_boards.simplify import SimplifyListing
@@ -136,23 +134,14 @@ def linkedin_shards(definitions: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 
 def plan(out: Path, config_path: Path = DEFAULT_PLAN_PATH) -> dict[str, Any]:
-    definitions, defaults = _load_config(config_path)
-    recent_hours = int(defaults.get("recent_hours", 48))
-    full_every = int(defaults.get("full_sweep_every", 30))
-    completed, seen_linkedin, seen_greenhouse = 0, [], []
+    definitions, _ = _load_config(config_path)
+    seen_linkedin, seen_greenhouse = [], []
     url = os.getenv("DATABASE_URL")
     if url:
         import psycopg
 
         with psycopg.connect(url, autocommit=True) as db:
             db.execute("SET default_transaction_read_only = on")
-            completed = db.execute(
-                """
-                SELECT count(*) FROM ingestion_runs
-                WHERE query->>'campaign' = %s AND query ? 'sweep_number' AND status IN (1, 2)
-                """,
-                (config_path.name,),
-            ).fetchone()[0]
             # Already-ingested LinkedIn fingerprints with a JD: shards skip them outright.
             seen_linkedin = [
                 row[0]
@@ -180,14 +169,8 @@ def plan(out: Path, config_path: Path = DEFAULT_PLAN_PATH) -> dict[str, Any]:
                     """
                 ).fetchall()
             ]
-    hours_old = collection_hours_window(
-        int(completed), recent_hours=recent_hours, full_sweep_every=full_every
-    )
     data = {
         "created_at": datetime.now(UTC).isoformat(),
-        "sweep_number": int(completed) + 1,
-        "sweep_mode": "full" if hours_old is None else f"recent-{hours_old}h",
-        "hours_old": hours_old,
         "linkedin": linkedin_shards(definitions),
         "seen_linkedin": seen_linkedin,
         "seen_greenhouse": seen_greenhouse,
@@ -195,8 +178,7 @@ def plan(out: Path, config_path: Path = DEFAULT_PLAN_PATH) -> dict[str, Any]:
     write_json(out / "plan.json", data)
     set_output("linkedin", data["linkedin"])
     log(
-        f"Plan: sweep #{data['sweep_number']} ({data['sweep_mode']}), "
-        f"{len(data['linkedin'])} LinkedIn shards, "
+        f"Plan: {len(data['linkedin'])} LinkedIn shards, "
         f"{len(seen_linkedin)} known LinkedIn IDs, "
         f"{len(seen_greenhouse)} known Greenhouse IDs"
     )
@@ -216,11 +198,9 @@ def _listing_from_dict(data: dict[str, Any]) -> SimplifyListing:
     return SimplifyListing(**{**values, "location": Location.model_validate(values["location"])})
 
 
-def discover(out: Path, config_path: Path = DEFAULT_PLAN_PATH) -> dict[str, Any]:
-    _, defaults = _load_config(config_path)
-    settings = job_board_settings(defaults)
+def discover(out: Path) -> dict[str, Any]:
     started = time.monotonic()
-    found = asyncio.run(discover_boards(config_path, settings))
+    found = asyncio.run(discover_boards())
     boards, stapply_jobs, listings, stats = (
         found.boards,
         found.stapply_jobs,
@@ -228,7 +208,7 @@ def discover(out: Path, config_path: Path = DEFAULT_PLAN_PATH) -> dict[str, Any]
         found.stats,
     )
     out.mkdir(parents=True, exist_ok=True)
-    save_boards(out / "boards.json", boards, note="Boards for this run (registry + discovery).")
+    save_boards(out / "boards.json", boards, note="Boards discovered for this run.")
     write_jobs(out / "stapply.jsonl.gz", stapply_jobs)
     write_json(out / "simplify.json", [_listing_to_dict(item) for item in listings])
     data = {"stats": stats, "seconds": round(time.monotonic() - started)}
@@ -283,8 +263,6 @@ def collect(
                 selected,
                 concurrency=4,
                 max_retries=int(defaults.get("max_attempts", 3)),
-                defer_linkedin_descriptions=kind == "linkedin",
-                hours_old_override=plan_data["hours_old"],
                 deadline=list_deadline,
             )
         )
@@ -333,11 +311,10 @@ def collect(
         seen_greenhouse = frozenset(plan_data.get("seen_greenhouse") or [])
         scope = Scope(seen_greenhouse_ids=seen_greenhouse)
         boards = load_boards(discover_dir / "boards.json")
-        selected_boards = [board for board in boards if board.provider != "workday"]
         budget = float(settings.get("boards_budget_seconds", 900))
         jobs, stats = asyncio.run(
             poll_boards(
-                selected_boards,
+                boards,
                 scope,
                 concurrency=int(settings["concurrency"]),
                 budget_seconds=budget,
@@ -554,14 +531,7 @@ def assemble_publish_inputs(root: Path) -> PublishInputs:
     summary = read_json(merged_path)
     jobs = read_jobs(merged_path.with_name("merged.jsonl.gz"))
     failures = list(summary.get("failures") or [])
-    plan_data = summary["plan"]
-    # Shown on the ops page next to the run's status.
-    query_stats = {
-        **(summary.get("query_stats") or {}),
-        "sweep_number": plan_data["sweep_number"],
-        "full_sweep": int(plan_data["hours_old"] is None),
-        "recent_hours": plan_data["hours_old"] or 0,
-    }
+    query_stats = dict(summary.get("query_stats") or {})
     shards = dict(summary.get("shards") or {})
     gapfill_path = next(root.rglob("gapfill.json"), None)
     if gapfill_path is not None:
@@ -605,7 +575,7 @@ def assemble_publish_inputs(root: Path) -> PublishInputs:
     )
 
 
-async def run_from_artifacts(root: Path, batch_size: int, config_path: Path = DEFAULT_PLAN_PATH):
+async def run_from_artifacts(root: Path, batch_size: int):
     """``publish`` job: dedupe + persist → archive → feed → ops report (see cloud.run)."""
     from cloud.campaign import persist_collection
     from ingestion_domain.config import Settings
@@ -622,8 +592,6 @@ async def run_from_artifacts(root: Path, batch_size: int, config_path: Path = DE
     try:
         return await persist_collection(
             database,
-            campaign=config_path.name,
-            sweep_number=inputs.plan["sweep_number"],
             normalized_jobs=inputs.jobs,
             failures=inputs.failures,
             hard_failures=inputs.hard_failures,
@@ -778,7 +746,6 @@ def fetch_workday_from_csc(
     SimplifyJobs gap-fill job can arrive twice (first without, then with its JD): the
     record with the longer description wins. Holds no database or R2 secrets.
     """
-    started = time.monotonic()
     now = now or datetime.now(UTC)
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="csc-ssh-") as tmpdir:
@@ -836,20 +803,16 @@ def fetch_workday_from_csc(
         "failed_boards": failed_boards[:FAILED_BOARD_SAMPLES],
         "csc": {
             "packages": run_ids,
-            "acknowledged_run_id": acknowledged or None,
             "run_id": latest_run.get("run_id"),
             "mode": latest_run.get("mode"),
             "status": latest_run.get("status"),
             "abort_reason": (latest_run.get("abort") or {}).get("reason"),
-            "finished_at": latest_run.get("finished_at"),
             "age_hours": age,
             "needs_attention": needs_attention,
             "latest_attempt": {
                 key: latest_attempt.get(key)
                 for key in ("run_id", "status", "finished_at", "abort_reason", "error")
             },
-            "statuses": {str(e["run_id"]): e.get("status") for e in packages},
-            "fetch_seconds": round(time.monotonic() - started),
         },
     }
     write_json(out / "result.json", result)

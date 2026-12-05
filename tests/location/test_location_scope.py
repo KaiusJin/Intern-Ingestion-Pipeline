@@ -4,19 +4,11 @@ import pytest
 
 from cloud import location as cloud_location
 from cloud.location import text as cloud_location_text
-from workday_collector import location as workday_location
-from workday_collector.location import text as workday_location_text
 
 
-@pytest.fixture(
-    params=[
-        (cloud_location, cloud_location_text),
-        (workday_location, workday_location_text),
-    ],
-    ids=["cloud", "workday"],
-)
-def loc_pair(request):
-    return request.param
+@pytest.fixture
+def loc_pair():
+    return cloud_location, cloud_location_text
 
 
 def test_structured_fields_are_trusted(loc_pair):

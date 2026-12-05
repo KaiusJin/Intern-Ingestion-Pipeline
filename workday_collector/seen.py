@@ -26,7 +26,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from workday_collector.domain.normalized_job import NormalizedJob
+from ingestion_domain.normalized_job import NormalizedJob
 
 STORE_VERSION = 1
 # A posting not listed for this long is dropped from the store (it may come back as new).
@@ -176,38 +176,42 @@ class SeenStore:
 # --------------------------------------------------------------------------- catalog
 
 
-def load_catalog(path: Path) -> list[NormalizedJob]:
+class CatalogJob(NormalizedJob):
+    """A slim emitted job plus the day it was emitted."""
+
+    emitted: str | None = None
+
+
+def load_catalog(path: Path) -> list[CatalogJob]:
     """Slim records of every job emitted so far (for SimplifyJobs coverage matching)."""
     if not path.exists():
         return []
-    jobs: list[NormalizedJob] = []
+    jobs: list[CatalogJob] = []
     with gzip.open(path, "rt", encoding="utf-8") as handle:
         for line in handle:
             if not line.strip():
                 continue
             try:
-                jobs.append(NormalizedJob.model_validate_json(line))
-            except ValidationError:
+                record = json.loads(line)
+                # Catalogs written before ``emitted`` kept the day in ``raw``.
+                record.setdefault("emitted", (record.pop("raw", None) or {}).get("emitted"))
+                jobs.append(CatalogJob.model_validate(record))
+            except (ValueError, ValidationError):
                 continue
     return jobs
 
 
-def save_catalog(
-    path: Path, previous: Iterable[NormalizedJob], new: Iterable[NormalizedJob]
-) -> int:
+def save_catalog(path: Path, previous: Iterable[CatalogJob], new: Iterable[NormalizedJob]) -> int:
     """Append ``new`` (slimmed) to the catalog; drop entries emitted over 6 months ago."""
     cutoff = (datetime.now(UTC).date() - timedelta(days=FORGET_AFTER_DAYS)).isoformat()
     today = datetime.now(UTC).date().isoformat()
-    merged: dict[str, NormalizedJob] = {}
+    merged: dict[str, CatalogJob] = {}
     for job in previous:
-        if str(job.raw.get("emitted", today)) >= cutoff:
+        if (job.emitted or today) >= cutoff:
             merged[job.source_fingerprint] = job
     for job in new:
-        slim = NormalizedJob.model_validate(
-            {
-                **{field: getattr(job, field) for field in _CATALOG_FIELDS},
-                "raw": {"emitted": today},
-            }
+        slim = CatalogJob.model_validate(
+            {**{field: getattr(job, field) for field in _CATALOG_FIELDS}, "emitted": today}
         )
         merged.setdefault(job.source_fingerprint, slim)
     lines = "".join(job.model_dump_json() + "\n" for job in merged.values())

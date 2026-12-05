@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from cloud.config import DEFAULT_BOARDS_PATH
 from cloud.location import is_remote_location
 from cloud.sources.job_boards import (
     Board,
@@ -22,7 +22,7 @@ from cloud.sources.job_boards.providers import (
     fetch_greenhouse,
     fetch_lever,
 )
-from cloud.sources.job_boards.relevance import title_kind
+from cloud.sources.job_boards.relevance import is_cs_internship
 from ingestion_domain.normalized_job import WorkMode
 
 # ----------------------------------------------------------------------------- boards
@@ -77,39 +77,31 @@ def test_registry_round_trip_merges_case_insensitively(tmp_path: Path):
     ]
 
 
-def test_committed_registry_is_valid():
-    if not DEFAULT_BOARDS_PATH.exists():
-        pytest.skip("local fallback job_boards.json is not tracked in git")
-    boards = load_boards(DEFAULT_BOARDS_PATH)
-    assert len(boards) > 100
-    assert {b.provider for b in boards} == {"greenhouse", "lever", "ashby"}
-
-
 # ----------------------------------------------------------------------------- relevance
 
 
 @pytest.mark.parametrize(
     ("title", "expected"),
     [
-        ("Software Engineer Intern (Summer 2027)", "internship"),
-        ("Data Scientist Co-op", "internship"),
-        ("Machine Learning Research Intern", "internship"),
-        ("Mechanical Engineering Intern", None),
-        ("Marketing Intern", None),
-        ("New Market Launch Intern (MBA), AI", None),
-        ("Senior Software Engineer", None),
-        ("Software Engineer, New Grad", None),
-        ("Entry-Level Software Engineer", None),
-        ("Junior Software Engineer", None),
-        ("Internal Tools Engineer", None),
+        ("Software Engineer Intern (Summer 2027)", True),
+        ("Data Scientist Co-op", True),
+        ("Machine Learning Research Intern", True),
+        ("Mechanical Engineering Intern", False),
+        ("Marketing Intern", False),
+        ("New Market Launch Intern (MBA), AI", False),
+        ("Senior Software Engineer", False),
+        ("Software Engineer, New Grad", False),
+        ("Entry-Level Software Engineer", False),
+        ("Junior Software Engineer", False),
+        ("Internal Tools Engineer", False),
     ],
 )
-def test_title_kind(title, expected):
-    assert title_kind(title) == expected
+def test_is_cs_internship(title, expected):
+    assert is_cs_internship(title) is expected
 
 
-def test_title_kind_uses_provider_intern_hint():
-    assert title_kind("Backend Engineer", intern_hint=True) == "internship"
+def test_is_cs_internship_uses_provider_intern_hint():
+    assert is_cs_internship("Backend Engineer", intern_hint=True)
 
 
 # ----------------------------------------------------------------------------- providers
@@ -434,8 +426,8 @@ def _getter_with(responses):
         sleep=sleep,
         clock=lambda: now[0],
         deadline=None,
-        min_interval=0.0,
         stats=Counter(),
+        stats_lock=threading.Lock(),
     )
     return get, waits
 
@@ -515,7 +507,6 @@ def test_stapply_rows_backfill_other_sources_and_discover_self_polled_boards():
     assert job.location.country_code == "US"
     assert [(b.provider, b.token) for b in result.boards] == [("greenhouse", "waymo")]
     assert result.stats["rejected_title"] == 1
-    assert result.stats["rejected_location"] == 1
 
 
 def test_stapply_query_filters_countries_and_staleness():
@@ -553,6 +544,7 @@ def test_catalog_carries_per_source_caps():
             "defaults": {
                 "max_results_by_source": {"indeed": 1000},
                 "page_size_by_source": {"indeed": 1000},
+                "recent_hours": 48,
             },
         }
     )
@@ -641,7 +633,6 @@ def test_simplify_coverage_and_gap_fill():
             source_url="https://job-boards.greenhouse.io/acme/jobs/111",
             title="Software Engineer Intern",
             company_name="Acme",
-            raw={},
         )
     ]
     report = coverage_report(listings, collected)
@@ -668,7 +659,6 @@ def test_simplify_matches_by_company_and_title_when_ids_differ():
             source_url="https://indeed/1",
             title="Research Intern - Summer 2027",
             company_name="Bolt Inc.",
-            raw={},
         )
     ]
     assert coverage_report(listings, collected)["covered"] == 1
@@ -699,15 +689,15 @@ def test_build_source_monitor_groups_collectors():
     from ingestion_domain.normalized_job import NormalizedJob
 
     jobs = [
-        NormalizedJob(source_fingerprint="1", source="workday", source_url="u1", title="t", raw={}),
+        NormalizedJob(source_fingerprint="1", source="workday", source_url="u1", title="t"),
         NormalizedJob(
             source_fingerprint="2",
             source="oracle",
             source_url="u2",
             title="t",
-            raw={"via": "stapply"},
+            via="stapply",
         ),
-        NormalizedJob(source_fingerprint="3", source="indeed", source_url="u3", title="t", raw={}),
+        NormalizedJob(source_fingerprint="3", source="indeed", source_url="u3", title="t"),
     ]
     monitor = build_source_monitor(jobs, [])
     assert monitor == {
@@ -720,7 +710,7 @@ def test_final_job_counts_use_the_same_collector_names():
     from ingestion_domain.normalized_job import NormalizedJob
 
     job = NormalizedJob(
-        source_fingerprint="1", source="oracle", source_url="u", title="t", raw={"via": "stapply"}
+        source_fingerprint="1", source="oracle", source_url="u", title="t", via="stapply"
     )
     assert source_group(job) == "stapply"
     gap = NormalizedJob(
@@ -728,7 +718,7 @@ def test_final_job_counts_use_the_same_collector_names():
         source="simplify",
         source_url="u",
         title="t",
-        raw={"via": "simplify"},
+        via="simplify",
     )
     assert source_group(gap) == "simplify"
 

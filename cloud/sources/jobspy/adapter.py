@@ -50,7 +50,6 @@ class JobSpyQuery(BaseModel):
     results_wanted: int = Field(default=20, ge=1, le=1000)
     country_indeed: str = "Canada"
     description_format: Literal["markdown", "html", "plain"] = "markdown"
-    linkedin_fetch_description: bool = False
     offset: int = Field(default=0, ge=0)
     hours_old: int | None = Field(default=None, ge=1)
     verbose: int = Field(default=1, ge=0, le=2)
@@ -83,7 +82,6 @@ def scrape_and_normalize(query: JobSpyQuery) -> tuple[pd.DataFrame, ScrapeResult
         results_wanted=query.results_wanted,
         country_indeed=query.country_indeed,
         description_format=query.description_format,
-        linkedin_fetch_description=query.linkedin_fetch_description,
         offset=query.offset,
         hours_old=query.hours_old,
         verbose=query.verbose,
@@ -196,8 +194,6 @@ def normalize_record(
         interval=optional_text(record.get("interval")),
         minimum=optional_float(record.get("min_amount")),
         maximum=optional_float(record.get("max_amount")),
-        currency=optional_text(record.get("currency")),
-        source=optional_text(record.get("salary_source")),
     )
     if not any(value is not None for value in salary.model_dump().values()):
         salary = None

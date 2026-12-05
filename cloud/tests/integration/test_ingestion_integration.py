@@ -22,6 +22,9 @@ from ingestion_domain.normalized_job import (
 )
 
 
+def _nonzero(counts: dict[str, int]) -> dict[str, int]:
+    return {key: value for key, value in counts.items() if value}
+
 def _as_datetime(value: Any) -> datetime:
     return datetime.fromisoformat(value) if isinstance(value, str) else value
 
@@ -69,8 +72,8 @@ class _FakeConnection:
         if "PG_ADVISORY_XACT_LOCK" in upper:
             return _FakeResult()
 
-        if "WITH INCOMING(SOURCE_FINGERPRINT, HAS_DESCRIPTION)" in upper:
-            fps, has_descs, seen_at, _ = params
+        if "AS INCOMING(FINGERPRINT, HAS_DESCRIPTION)" in upper:
+            fps, has_descs = params
             by_fp = {bytes(s["source_fingerprint"]): s for s in self._db.job_sources.values()}
             skipped = []
             for fp, has_desc in zip(fps, has_descs, strict=True):
@@ -79,8 +82,6 @@ class _FakeConnection:
                     continue
                 job = self._db.jobs[src["job_id"]]
                 if (not has_desc) or bool((job.get("description") or "").strip()):
-                    for row in (src, job):
-                        row["last_seen_at"] = max(_as_datetime(row["last_seen_at"]), seen_at)
                     skipped.append({"source_fingerprint": bytes(fp).hex()})
             return _FakeResult(skipped)
 
@@ -179,7 +180,6 @@ def _make_job(
         work_mode=work_mode,
         description=description,
         salary=salary,
-        raw={"source": source, "id": source_job_id},
     )
 
 
@@ -223,7 +223,7 @@ def test_same_batch_cross_source_merge_and_single_finalization(monkeypatch) -> N
         )
     )
 
-    assert dict(+report.outcomes) == {"created": 1, "merged": 1}
+    assert _nonzero(report["outcomes"]) == {"created": 1, "merged": 1}
     assert classify_calls == 1
     assert len(db.jobs) == 1
     assert len(db.job_sources) == 2
@@ -261,7 +261,7 @@ def test_repeat_source_skips_with_zero_writes_and_backfills_missing_jd_once() ->
             pool=db, jobs=[with_jd, missing_jd], scraped_at=now, batch_size=50
         )
     )
-    assert dict(+r1.outcomes) == {"created": 2}
+    assert _nonzero(r1["outcomes"]) == {"created": 2}
     writes_after_r1 = len(db.write_queries)
 
     # Round 2: li-1 skipped (0 writes); li-2 backfills missing JD and runs finalize once.
@@ -278,7 +278,7 @@ def test_repeat_source_skips_with_zero_writes_and_backfills_missing_jd_once() ->
             batch_size=50,
         )
     )
-    assert dict(+r2.outcomes) == {"unchanged": 1, "updated": 1}
+    assert _nonzero(r2["outcomes"]) == {"unchanged": 1, "updated": 1}
 
     backfilled = db.jobs[2]
     assert backfilled["description"] is not None
@@ -289,7 +289,7 @@ def test_repeat_source_skips_with_zero_writes_and_backfills_missing_jd_once() ->
     )
     assert (backfilled["recruiting_season"], backfilled["recruiting_year"]) == ("winter", 2027)
 
-    # Round 3: both now have JDs, so re-ingesting rewrites no row; it only marks them seen.
+    # Round 3: both now have JDs, so re-ingesting writes nothing.
     writes_before_r3 = len(db.write_queries)
     later = now + timedelta(days=1)
     r3 = asyncio.run(
@@ -303,12 +303,9 @@ def test_repeat_source_skips_with_zero_writes_and_backfills_missing_jd_once() ->
             batch_size=50,
         )
     )
-    assert dict(+r3.outcomes) == {"unchanged": 2}
+    assert _nonzero(r3["outcomes"]) == {"unchanged": 2}
     assert len(db.write_queries) == writes_before_r3
     assert writes_after_r1 < writes_before_r3
-    assert {row["last_seen_at"] for row in [*db.jobs.values(), *db.job_sources.values()]} == {
-        later
-    }
 
 
 def test_cross_batch_merge_preserves_atomic_salary_location_and_work_mode() -> None:
@@ -350,7 +347,7 @@ def test_cross_batch_merge_preserves_atomic_salary_location_and_work_mode() -> N
         )
     )
 
-    assert dict(+report.outcomes) == {"created": 1, "merged": 1}
+    assert _nonzero(report["outcomes"]) == {"created": 1, "merged": 1}
     assert len(db.jobs) == 1
     job = db.jobs[1]
     # Atomic location replacement (Vancouver BC CA, never spliced with WA US).

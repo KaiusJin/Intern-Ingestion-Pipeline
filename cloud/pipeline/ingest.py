@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections import Counter
-from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime
 from time import perf_counter
+from typing import Any
 
 from psycopg_pool import AsyncConnectionPool
 
@@ -17,81 +15,58 @@ from ingestion_domain.jobs import canonical_job_from_normalized
 from ingestion_domain.normalized_job import NormalizedJob
 
 
-@dataclass(frozen=True, slots=True)
-class SalaryEnrichmentStats:
-    structured: int = 0
-    regex: int = 0
-    not_found: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class RecruitingTermEnrichmentStats:
-    regex: int = 0
-    not_found: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class IngestionPipelineReport:
-    outcomes: Counter[str]
-    salary: SalaryEnrichmentStats
-    recruiting_term: RecruitingTermEnrichmentStats
-
-
 async def run_ingestion_pipeline(
     *,
     pool: AsyncConnectionPool,
     jobs: list[NormalizedJob],
     scraped_at: datetime,
     batch_size: int,
-    outcomes: Counter[str] | None = None,
     timings: DedupeTimings | None = None,
-    after_persist: Callable[[Counter[str]], None] | None = None,
-) -> IngestionPipelineReport:
-    """Canonicalize, deduplicate, finalize (classify/salary/term) and persist in batches."""
+) -> dict[str, Any]:
+    """Canonicalize, deduplicate, finalize (classify/salary/term) and persist in batches.
 
-    if timings is None:
-        timings = DedupeTimings()
+    Returns the outcome counts and the salary / recruiting-term enrichment counts.
+    """
+
+    timings = timings or DedupeTimings()
     repository = JobIngestionRepository(pool, timings=timings)
     started = perf_counter()
     total = len(jobs)
     batches = (total + batch_size - 1) // batch_size
     log(f"Ingestion started: {total} records, {batches} batches of up to {batch_size}")
+    outcomes: Counter[str] = Counter()
     structured_salaries = 0
-    pipeline_outcomes = outcomes if outcomes is not None else Counter()
     for offset in range(0, total, batch_size):
         batch_started = perf_counter()
         with timings.measure("normalize"):
             batch = [
-                await asyncio.to_thread(canonical_job_from_normalized, job, scraped_at=scraped_at)
+                canonical_job_from_normalized(job, scraped_at=scraped_at)
                 for job in jobs[offset : offset + batch_size]
             ]
         structured_salaries += sum(job.salary is not None for job in batch)
-        persisted = await repository.ingest_batch(jobs=batch, scraped_at=scraped_at)
-        pipeline_outcomes.update(persisted)
+        persisted = await repository.ingest_batch(jobs=batch)
+        outcomes.update(persisted)
         processed = offset + len(batch)
-        elapsed = perf_counter() - started
         log(
             f"Ingestion batch {offset // batch_size + 1}/{batches}: "
             f"processed={processed}/{total} ({100 * processed / total:.1f}%), "
             f"created={persisted['created']}, merged={persisted['merged']}, "
             f"updated={persisted['updated']}, unchanged={persisted['unchanged']}; "
-            f"batch={perf_counter() - batch_started:.1f}s, elapsed={elapsed:.1f}s"
+            f"batch={perf_counter() - batch_started:.1f}s, "
+            f"elapsed={perf_counter() - started:.1f}s"
         )
-    if after_persist is not None:
-        after_persist(pipeline_outcomes)
-
     enrichment = repository.enrichment_counts
-    salary = SalaryEnrichmentStats(
-        structured=structured_salaries,
-        regex=enrichment["salary_regex"],
-        not_found=enrichment["salary_not_found"],
-    )
-    recruiting_term = RecruitingTermEnrichmentStats(
-        regex=enrichment["term_regex"],
-        not_found=enrichment["term_not_found"],
-    )
-    return IngestionPipelineReport(
-        outcomes=pipeline_outcomes,
-        salary=salary,
-        recruiting_term=recruiting_term,
-    )
+    return {
+        "outcomes": {
+            key: outcomes[key] for key in ("created", "merged", "updated", "unchanged")
+        },
+        "salary": {
+            "structured": structured_salaries,
+            "regex": enrichment["salary_regex"],
+            "not_found": enrichment["salary_not_found"],
+        },
+        "recruiting_term": {
+            "regex": enrichment["term_regex"],
+            "not_found": enrichment["term_not_found"],
+        },
+    }

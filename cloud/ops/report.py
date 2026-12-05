@@ -320,7 +320,6 @@ def history_row(report: dict[str, Any]) -> dict[str, Any]:
         "duration_s": wall_seconds(report) or report.get("duration_seconds"),
         "publish_s": report.get("duration_seconds"),
         "jobs": report.get("unique_jobs_collected"),
-        "created": (report.get("database_stats") or {}).get("created"),
         "db_live": database.get("jobs_live"),
         "db_new": database.get("jobs_new_this_run"),
         "db_archived": database.get("jobs_archived_this_run"),
@@ -405,9 +404,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         ],
     )
     lines += _table(
-        ("DB source", "Live jobs", "Seen this run", "New this run"),
+        ("DB source", "Live jobs", "New this run"),
         [
-            (n, d["live_jobs"], d["seen_this_run"], d["new_this_run"])
+            (n, d["live_jobs"], d["new_this_run"])
             for n, d in (database.get("sources") or {}).items()
         ],
     )

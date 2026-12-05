@@ -145,13 +145,11 @@ def test_salary_annualization() -> None:
 def test_bare_pay_range_preserves_hourly_decimals() -> None:
     result = extract_salary_from_description(
         "Applications are open. Pay Range: $14.5 - $30.51",
-        country_code="US",
     )
     assert result is not None
     assert result.interval == "hourly"
     assert result.minimum == Decimal("14.5")
     assert result.maximum == Decimal("30.51")
-    assert result.currency == "USD"
 
 
 def test_salary_parser_skips_postal_code_before_pay_range() -> None:
@@ -160,8 +158,7 @@ def test_salary_parser_skips_postal_code_before_pay_range() -> None:
         Job Location Postal Code: 77058-2900
         The US base salary range for this position is
         $20.00 - $45.00
-        """,
-        country_code="US",
+        """
     )
     assert result is not None
     assert result.interval == "hourly"

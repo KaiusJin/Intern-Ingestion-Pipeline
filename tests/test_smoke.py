@@ -10,8 +10,8 @@ from typing import Any, ClassVar
 
 import pytest
 
+from cloud.location import format_location_display, parse_location
 from workday_collector import DEFAULT_BOARDS_PATH, load_boards
-from workday_collector.location import format_location_display, parse_location
 from workday_collector.run import main, run_workday_collection
 
 
@@ -22,14 +22,14 @@ def test_all_modules_importable() -> None:
         "workday_collector.collector",
         "workday_collector.console",
         "workday_collector.providers",
-        "workday_collector.relevance",
+        "cloud.sources.job_boards.relevance",
         "workday_collector.run",
         "workday_collector.simplify",
         "workday_collector.stapply",
-        "workday_collector.location",
-        "workday_collector.work_mode",
-        "workday_collector.domain.location",
-        "workday_collector.domain.normalized_job",
+        "cloud.location",
+        "cloud.sources.work_mode",
+        "ingestion_domain.location",
+        "ingestion_domain.normalized_job",
     )
     for name in modules:
         importlib.import_module(name)

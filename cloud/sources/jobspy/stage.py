@@ -38,10 +38,8 @@ _PERMANENT_ERROR_MARKERS = ("location not parsed", "has no attribute")
 
 
 def is_retryable_collection_error(error: Exception) -> bool:
-    """Stop deterministic errors; LinkedIn rate limits are waited out by the caller."""
+    """Stop deterministic errors; LinkedIn rate limits never reach here (waited out first)."""
 
-    if isinstance(error, LinkedInRateLimitException):
-        return False
     message = str(error).casefold()
     if any(marker in message for marker in _PERMANENT_ERROR_MARKERS):
         return False
@@ -64,8 +62,6 @@ async def collect_queries(
     *,
     concurrency: int = 4,
     max_retries: int = 3,
-    defer_linkedin_descriptions: bool = False,
-    hours_old_override: int | None = None,
     deadline: float | None = None,
 ) -> tuple[list[NormalizedJob], list[str], dict[str, int]]:
     """Run every planned query.
@@ -80,7 +76,6 @@ async def collect_queries(
     disabled_sources: set[str] = set()
     lock = asyncio.Lock()
     semaphore = asyncio.Semaphore(max(1, concurrency))
-    linkedin_lock = asyncio.Lock()
 
     tasks: list[tuple[dict[str, Any], str]] = []
     for definition in definitions:
@@ -115,10 +110,6 @@ async def collect_queries(
             while offset < maximum:
                 requested = min(page_size, maximum - offset)
                 values = dict(definition["query"])
-                if hours_old_override is not None and source in {"indeed", "linkedin"}:
-                    values["hours_old"] = hours_old_override
-                if source == "linkedin" and defer_linkedin_descriptions:
-                    values["linkedin_fetch_description"] = False
                 query = JobSpyQuery.model_validate(
                     {**values, "sites": [source], "offset": offset, "results_wanted": requested}
                 )
@@ -248,17 +239,8 @@ async def collect_queries(
                     f"{len(seen_for_query)} source jobs (unique total: {len(collected)})"
                 )
 
-    async def _collect_single_query(definition: dict[str, Any], source: str, task_idx: int) -> None:
-        if source == "linkedin":
-            # Wait outside the global semaphore so Indeed can keep collecting
-            # while LinkedIn is throttled. Recheck the source circuit inside.
-            async with linkedin_lock:
-                await _collect_query(definition, source, task_idx)
-        else:
-            await _collect_query(definition, source, task_idx)
-
     await asyncio.gather(
-        *[_collect_single_query(defn, src, idx) for idx, (defn, src) in enumerate(tasks, start=1)]
+        *[_collect_query(defn, src, idx) for idx, (defn, src) in enumerate(tasks, start=1)]
     )
     return list(collected.values()), failures, stats
 
@@ -273,9 +255,9 @@ async def hydrate_linkedin_descriptions(
     linkedin_jobs = [job for job in jobs if job.source == "linkedin" and not job.description]
     hydrated: dict[str, NormalizedJob] = {}
     semaphore = asyncio.Semaphore(max(1, concurrency))
+    # One event loop thread: plain counters need no lock.
     fetched = 0
     failed = 0
-    counter_lock = asyncio.Lock()
     unfinished = 0
     rate_limit_waits = 0
     past_deadline = False
@@ -283,8 +265,7 @@ async def hydrate_linkedin_descriptions(
     async def _fetch(job: NormalizedJob) -> None:
         nonlocal fetched, failed, unfinished, rate_limit_waits, past_deadline
         if not job.source_job_id:
-            async with counter_lock:
-                failed += 1
+            failed += 1
             return
         details: dict[str, Any] = {}
         ran_out = False
@@ -304,8 +285,7 @@ async def hydrate_linkedin_descriptions(
                     if deadline is not None and time.monotonic() + wait > deadline:
                         past_deadline = True
                         continue
-                    async with counter_lock:
-                        rate_limit_waits += 1
+                    rate_limit_waits += 1
                     log(f"LinkedIn details rate limited; retrying in {wait:.0f}s", level="WARN")
                     await asyncio.sleep(wait)
                 except Exception as error:
@@ -318,14 +298,11 @@ async def hydrate_linkedin_descriptions(
                     break
         if details.get("description"):
             hydrated[job.source_fingerprint] = merge_linkedin_details(job, details)
-            async with counter_lock:
-                fetched += 1
+            fetched += 1
+        elif ran_out:
+            unfinished += 1
         else:
-            async with counter_lock:
-                if ran_out:
-                    unfinished += 1
-                else:
-                    failed += 1
+            failed += 1
 
     await asyncio.gather(*[_fetch(job) for job in linkedin_jobs])
     merged_jobs = [hydrated.get(job.source_fingerprint, job) for job in jobs]

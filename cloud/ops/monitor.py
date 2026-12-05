@@ -10,7 +10,7 @@ from ingestion_domain.normalized_job import NormalizedJob
 
 def source_group(job: NormalizedJob) -> str:
     """Monitoring bucket: one per collector, not per underlying ATS."""
-    via = (job.raw or {}).get("via")
+    via = job.via
     if via in {"stapply", "simplify"}:
         return via
     if job.source in {"greenhouse", "lever", "ashby", "workday"}:

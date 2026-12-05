@@ -6,14 +6,12 @@ import json
 
 JOB_FIELDS = [
     "title",
-    "title_normalized",
     "company_name",
     "company_normalized",
     "location_text",
     "city",
     "region_code",
     "country_code",
-    "location_normalized",
     "work_mode",
     "job_category",
     "job_subcategories",
@@ -21,22 +19,17 @@ JOB_FIELDS = [
     "date_posted",
     "published_sort_at",
     "description",
-    "description_hash",
     "salary_min",
     "salary_max",
-    "dedupe_block_key",
     "recruiting_season",
     "recruiting_year",
-    "first_seen_at",
 ]
 SOURCE_FIELDS = [
     "source",
     "source_job_id",
     "source_url",
     "direct_url",
-    "direct_url_hash",
     "source_fingerprint",
-    "first_seen_at",
 ]
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from threading import Event, Lock
 from types import SimpleNamespace
 
 from cloud.sources.jobspy import stage
@@ -142,38 +141,6 @@ def test_linkedin_rate_limit_stops_only_at_the_deadline(monkeypatch) -> None:
     assert all(":unfinished:" in failure for failure in failures)
 
 
-def test_queued_linkedin_queries_leave_capacity_for_indeed(monkeypatch) -> None:
-    indeed_finished = Event()
-    counter_lock = Lock()
-    active_linkedin = 0
-    maximum_active = 0
-    indeed_progressed = []
-
-    def scrape(query):
-        nonlocal active_linkedin, maximum_active
-        if query.sites == ["indeed"]:
-            indeed_finished.set()
-        else:
-            with counter_lock:
-                active_linkedin += 1
-                maximum_active = max(maximum_active, active_linkedin)
-            indeed_progressed.append(indeed_finished.wait(timeout=2))
-            with counter_lock:
-                active_linkedin -= 1
-        return "frame", SimpleNamespace(jobs=[])
-
-    monkeypatch.setattr(stage, "scrape_checked", scrape)
-    definitions = [_definition(f"linkedin-{i}", "linkedin") for i in range(3)]
-    definitions.append(_definition("indeed", "indeed"))
-
-    _, failures, stats = asyncio.run(stage.collect_queries(definitions, concurrency=2))
-
-    assert indeed_progressed == [True, True, True]
-    assert maximum_active == 1
-    assert not failures
-    assert stats["succeeded"] == 4
-
-
 def _linkedin_jobs(count: int):
     return [
         normalize_record(
@@ -225,29 +192,6 @@ def test_detail_deadline_marks_unfinished_without_wasting_requests(monkeypatch) 
     assert calls == []  # already past the deadline: no request is wasted
     assert all(job.description is None for job in hydrated)
     assert stats["linkedin_detail_unfinished"] == 3
-
-
-def test_collection_can_defer_linkedin_descriptions(monkeypatch) -> None:
-    seen = []
-
-    def scrape(query):
-        seen.append((query.linkedin_fetch_description, query.hours_old))
-        return "frame", SimpleNamespace(jobs=[])
-
-    definition = _definition("linkedin-query", "linkedin")
-    definition["query"]["linkedin_fetch_description"] = True
-    monkeypatch.setattr(stage, "scrape_checked", scrape)
-
-    asyncio.run(
-        stage.collect_queries(
-            [definition],
-            concurrency=1,
-            defer_linkedin_descriptions=True,
-            hours_old_override=48,
-        )
-    )
-
-    assert seen == [(False, 48)]
 
 
 def test_short_page_ends_the_query_without_a_second_pass(monkeypatch) -> None:

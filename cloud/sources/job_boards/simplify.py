@@ -28,7 +28,7 @@ from cloud.sources.job_boards.boards import (
     greenhouse_embed_candidates,
     merge_boards,
 )
-from cloud.sources.job_boards.relevance import title_kind
+from cloud.sources.job_boards.relevance import is_cs_internship
 from ingestion_domain.normalized_job import NormalizedJob, build_source_fingerprint
 
 LISTINGS = {
@@ -119,7 +119,7 @@ def parse_listings(
             if not title or not url:
                 continue
             if (
-                title_kind(title, intern_hint=True) is None
+                not is_cs_internship(title, intern_hint=True)
                 and str(row.get("category") or "").casefold() not in CS_CATEGORIES
             ):
                 stats["out_of_scope_title"] += 1
@@ -266,7 +266,7 @@ def gap_fill_jobs(
             company_name=listing.company or None,
             location=listing.location,
             date_posted=_posted(listing.date_posted),
-            raw={"via": "simplify"},
+            via="simplify",
         )
         jobs[job.source_fingerprint] = job
     return sorted(jobs.values(), key=lambda job: job.source_fingerprint)
@@ -295,7 +295,6 @@ def fetch_simplify(
         ),
         get_status,
     )
-    stats["embedded_greenhouse_boards"] = len(embedded)
     boards = merge_boards(boards, embedded)
     stats["boards_discovered"] = len(boards)
     return SimplifySnapshot(listings=listings, boards=boards, stats=stats)

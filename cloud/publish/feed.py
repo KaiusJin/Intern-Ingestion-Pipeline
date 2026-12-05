@@ -8,7 +8,7 @@ from ingestion_domain.job_feed import JOB_FIELDS, SOURCE_FIELDS, decode_package,
 
 def collect_changes(db, previous_version):
     # Build and hash the allowlisted projection inside Postgres. Only changed rows
-    # cross the Supabase network boundary. Observation clocks travel as metadata.
+    # cross the Supabase network boundary.
     fields = ", ".join(f"j.{col}" for col in JOB_FIELDS)
     source_fields = ", ".join(f"s.{col}" for col in SOURCE_FIELDS)
     with db.transaction():
@@ -16,15 +16,12 @@ def collect_changes(db, previous_version):
         db.execute("SET LOCAL TIME ZONE 'UTC'")
         db.execute(f"""
             CREATE TEMP VIEW feed_rows AS
-            SELECT j.job_id, j.last_seen_at, src.observations,
+            SELECT j.job_id,
                    to_jsonb(job) || jsonb_build_object('sources', src.sources) AS content
             FROM jobs j CROSS JOIN LATERAL (SELECT {fields}) job
             CROSS JOIN LATERAL (
                 SELECT coalesce(jsonb_agg(to_jsonb(item) ORDER BY s.source_fingerprint),
-                                '[]') AS sources,
-                       jsonb_object_agg(encode(s.source_fingerprint,'hex'), jsonb_build_object(
-                           'last_seen_at', s.last_seen_at
-                       )) AS observations
+                                '[]') AS sources
                 FROM job_sources s CROSS JOIN LATERAL (SELECT {source_fields}) item
                 WHERE s.job_id=j.id
             ) src
@@ -53,7 +50,7 @@ def collect_changes(db, previous_version):
         )
         changes = db.execute(
             """
-            SELECT v.job_id, r.content, r.last_seen_at, r.observations
+            SELECT v.job_id, r.content
             FROM feed_versions v LEFT JOIN feed_rows r USING(job_id)
             WHERE v.sync_seq > %s ORDER BY v.job_id
         """,
@@ -61,14 +58,12 @@ def collect_changes(db, previous_version):
         ).fetchall()
         db.execute("DROP VIEW pg_temp.feed_rows")
     rows = []
-    for key, content, seen_at, observations in changes:
+    for key, content in changes:
         row = {"job_id": str(key)}
         if content is None:
             row["deleted"] = True
         else:
-            row.update(content, last_seen_at=seen_at.isoformat())
-            for source in row["sources"]:
-                source.update(observations[source["source_fingerprint"].removeprefix("\\x")])
+            row.update(content)
         rows.append(row)
     return (seq if rows or not previous_version else previous_version), rows
 

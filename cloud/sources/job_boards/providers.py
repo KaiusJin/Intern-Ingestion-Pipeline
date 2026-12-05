@@ -17,7 +17,7 @@ from cloud.location import (
     resolve_location,
 )
 from cloud.sources.job_boards.boards import Board
-from cloud.sources.job_boards.relevance import title_kind
+from cloud.sources.job_boards.relevance import is_cs_internship
 from cloud.sources.work_mode import source_work_mode
 from ingestion_domain.normalized_job import (
     NormalizedJob,
@@ -27,13 +27,13 @@ from ingestion_domain.normalized_job import (
 
 
 class HttpGet(Protocol):
-    def __call__(self, url: str, params: dict[str, Any] | None = None, json: Any = None) -> Any:
-        """GET (or POST ``json``); decoded JSON, or None when the board does not exist."""
+    def __call__(self, url: str, params: dict[str, Any] | None = None) -> Any:
+        """GET; decoded JSON, or None when the board does not exist."""
 
 
 @dataclass
 class Scope:
-    # Greenhouse job IDs already stored with a JD: their detail request is skipped.
+    # Greenhouse job IDs already stored with a JD: skipped entirely (no detail request).
     seen_greenhouse_ids: frozenset[str] = frozenset()
 
 
@@ -130,8 +130,7 @@ def fetch_greenhouse(board: Board, get: HttpGet, scope: Scope) -> BoardResult:
         job_id = str(item["id"])
         if job_id in scope.seen_greenhouse_ids:
             continue
-        kind = title_kind(item.get("title") or "")
-        if kind is None:
+        if not is_cs_internship(item.get("title") or ""):
             continue
         offices = [o.get("location") or o.get("name") for o in item.get("offices") or []]
         location = (item.get("location") or {}).get("name")
@@ -169,11 +168,10 @@ def fetch_lever(board: Board, get: HttpGet, scope: Scope) -> BoardResult:
     for item in payload:
         categories = item.get("categories") or {}
         commitment = categories.get("commitment")
-        kind = title_kind(
+        if not is_cs_internship(
             item.get("text") or "",
             intern_hint="intern" in (commitment or "").casefold(),
-        )
-        if kind is None:
+        ):
             continue
         # Lever's ISO ``country`` belongs to the primary location.
         country = item.get("country")
@@ -240,11 +238,10 @@ def fetch_ashby(board: Board, get: HttpGet, scope: Scope) -> BoardResult:
     for item in listed:
         if item.get("isListed") is False:
             continue
-        kind = title_kind(
+        if not is_cs_internship(
             item.get("title") or "",
             intern_hint=item.get("employmentType") == "Intern",
-        )
-        if kind is None:
+        ):
             continue
         places = _ashby_places(item.get("address"), item.get("location"))
         for secondary in item.get("secondaryLocations") or []:

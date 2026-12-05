@@ -118,8 +118,7 @@ class LinkedIn(Scraper):
                     seen_ids.add(job_id)
 
                     try:
-                        fetch_desc = scraper_input.linkedin_fetch_description
-                        job_post = self._process_job(job_card, job_id, fetch_desc)
+                        job_post = self._process_job(job_card, job_id)
                         if job_post:
                             job_list.append(job_post)
                         if not continue_search():
@@ -135,23 +134,20 @@ class LinkedIn(Scraper):
         job_list = job_list[: scraper_input.results_wanted]
         return JobResponse(jobs=job_list)
 
-    def _process_job(
-        self, job_card: Tag, job_id: str, full_descr: bool
-    ) -> Optional[JobPost]:
+    def _process_job(self, job_card: Tag, job_id: str) -> Optional[JobPost]:
+        """A search card; its JD is fetched later by ``get_job_details``."""
         salary_tag = job_card.find("span", class_="job-search-card__salary-info")
 
-        compensation = description = None
+        compensation = None
         if salary_tag:
             salary_text = salary_tag.get_text(separator=" ").strip()
             salary_values = [currency_parser(value) for value in salary_text.split("-")]
             salary_min = salary_values[0]
             salary_max = salary_values[1]
-            currency = salary_text[0] if salary_text[0] != "$" else "USD"
 
             compensation = Compensation(
                 min_amount=int(salary_min),
                 max_amount=int(salary_max),
-                currency=currency,
             )
 
         title_tag = job_card.find("span", class_="sr-only")
@@ -180,10 +176,6 @@ class LinkedIn(Scraper):
                 date_posted = datetime.strptime(datetime_str, "%Y-%m-%d")
             except:
                 date_posted = None
-        job_details = {}
-        if full_descr:
-            job_details = self._get_job_details(job_id)
-
         return JobPost(
             id=f"li-{job_id}",
             title=title,
@@ -192,8 +184,6 @@ class LinkedIn(Scraper):
             date_posted=date_posted,
             job_url=f"{self.base_url}/jobs/view/{job_id}",
             compensation=compensation,
-            description=job_details.get("description"),
-            job_url_direct=job_details.get("job_url_direct"),
         )
 
     def get_job_details(

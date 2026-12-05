@@ -62,7 +62,6 @@ class Compensation(BaseModel):
     interval: Optional[CompensationInterval] = None
     min_amount: float | None = None
     max_amount: float | None = None
-    currency: Optional[str] = "USD"
 
 
 class DescriptionFormat(Enum):
@@ -96,11 +95,6 @@ class Site(Enum):
     INDEED = "indeed"
 
 
-class SalarySource(Enum):
-    DIRECT_DATA = "direct_data"
-    DESCRIPTION = "description"
-
-
 class ScraperInput(BaseModel):
     site_type: list[Site]
     search_term: str | None = None
@@ -109,7 +103,6 @@ class ScraperInput(BaseModel):
     country: Country | None = Country.USA
     distance: int | None = None
     offset: int = 0
-    linkedin_fetch_description: bool = False
     description_format: DescriptionFormat | None = DescriptionFormat.MARKDOWN
 
     results_wanted: int = 15

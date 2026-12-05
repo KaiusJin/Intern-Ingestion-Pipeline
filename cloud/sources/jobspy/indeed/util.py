@@ -30,11 +30,6 @@ def get_compensation(compensation: dict) -> Compensation | None:
         interval=interval,
         min_amount=int(min_range) if min_range is not None else None,
         max_amount=int(max_range) if max_range is not None else None,
-        currency=(
-            compensation["estimated"]["currencyCode"]
-            if compensation["estimated"]
-            else compensation["currencyCode"]
-        ),
     )
 
 

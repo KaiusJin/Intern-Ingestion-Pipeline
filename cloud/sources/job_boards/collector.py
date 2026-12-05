@@ -21,13 +21,11 @@ logger = logging.getLogger(__name__)
 USER_AGENT = "WeCanFindIntern-job-collector/1.0 (+public job boards)"
 RATE_LIMIT_STATUS = {429}
 TRANSIENT_STATUS = {500, 502, 503, 504}
-# Workday answers a removed career site with 422 instead of 404.
-MISSING_STATUS = {404, 410, 422}
+MISSING_STATUS = {404, 410}
 TRANSIENT_BACKOFF_SECONDS = (2, 5, 15)
-# A 429 pauses only that host and retries the same request; it never fails a board.
-# Workday throttles every client (residential and CSC IPs alike), so short pauses
-# that relax after each success keep the queue moving; a Retry-After header from the
-# host wins over the ladder.
+# A 429 pauses only that worker and retries the same request; it never fails a board.
+# Short pauses that relax after each success keep the queue moving; a Retry-After
+# header from the host wins over the ladder.
 COOLDOWN_LADDER_SECONDS = (5, 10, 20, 30)
 RETRY_AFTER_MAX_SECONDS = 60
 
@@ -47,49 +45,34 @@ class AtsCollection:
     failed_boards: list[str] = field(default_factory=list)
 
 
-def host_key(board: Board) -> str:
-    return board.provider
-
-
 def _http_getter(
     session: Any,
     *,
     sleep: Callable[[float], None],
     clock: Callable[[], float],
     deadline: float | None,
-    min_interval: float,
     stats: Counter[str],
-    stats_lock: threading.Lock | None = None,
+    stats_lock: threading.Lock,
 ):
-    state = {"last": 0.0, "level": 0}
+    state = {"level": 0}
 
     def wait(seconds: float) -> None:
         if deadline is not None and clock() + seconds > deadline:
             raise _DeadlineReached
         sleep(seconds)
 
-    def get(url: str, params: dict[str, Any] | None = None, json: Any = None) -> Any:
+    def get(url: str, params: dict[str, Any] | None = None) -> Any:
         transient = 0
         last_error = ""
         while True:
-            gap = state["last"] + min_interval - clock()
-            if gap > 0:
-                wait(gap)
-            state["last"] = clock()
             try:
-                if json is None:
-                    response = session.get(url, params=params, timeout=30)
-                else:
-                    response = session.post(url, params=params, json=json, timeout=30)
+                response = session.get(url, params=params, timeout=30)
                 status = response.status_code
             except Exception as exc:  # connection reset, timeout, DNS
                 status, last_error = None, type(exc).__name__
             if status in RATE_LIMIT_STATUS:
-                if stats_lock is None:
+                with stats_lock:
                     stats["rate_limited"] += 1
-                else:
-                    with stats_lock:
-                        stats["rate_limited"] += 1
                 ladder = COOLDOWN_LADDER_SECONDS
                 retry_after = str(response.headers.get("Retry-After", "")).strip()
                 if retry_after.isdigit():
@@ -130,10 +113,10 @@ def collect_ats_jobs(
     progress: Callable[[str], None] | None = None,
     progress_every: float = 60.0,
 ) -> AtsCollection:
-    """Fetch boards with one worker pool per API host.
+    """Fetch boards with one worker pool per provider.
 
-    Each Workday pod gets one sequential worker and each JSON board API
-    ``concurrency`` workers, so a throttled host only slows itself. The board
+    Each provider's API gets ``concurrency`` workers, so a throttled provider
+    only slows itself. The board
     order is rotated per run (``rotation_seed``, default: the current hour) so
     boards cut off by the deadline are reached first on a later run. A board
     that fails is reported, never fatal. ``progress`` receives a status line at
@@ -145,21 +128,13 @@ def collect_ats_jobs(
 
         def session_factory() -> Any:
             session = requests.Session()
-            session.headers.update(
-                {
-                    "User-Agent": USER_AGENT,
-                    "Accept": "application/json",
-                    "Content-Type": "application/json",
-                }
-            )
+            session.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
             return session
 
     queues: dict[str, deque[Board]] = {}
     rng = random.Random(int(time.time() // 3600) if rotation_seed is None else rotation_seed)
     for board in sorted(boards):
-        if board.provider not in FETCHERS:
-            continue
-        queues.setdefault(host_key(board), deque()).append(board)
+        queues.setdefault(board.provider, deque()).append(board)
     for queue in queues.values():
         queue.rotate(rng.randrange(len(queue)))
 
@@ -180,7 +155,7 @@ def collect_ats_jobs(
             (key for key in totals if done[key] < totals[key]),
             key=lambda key: done[key] - totals[key],
         )
-        hosts = ", ".join(f"{key.split(':')[-1]} {done[key]}/{totals[key]}" for key in behind[:4])
+        hosts = ", ".join(f"{key} {done[key]}/{totals[key]}" for key in behind[:4])
         progress(
             f"ATS progress {(last_progress - started) / 60:.0f} min: "
             f"{sum(done.values())}/{sum(totals.values())} boards "
@@ -194,7 +169,7 @@ def collect_ats_jobs(
     def record(board: Board, outcome: BoardResult | None, error: Exception | None) -> None:
         label = f"{board.provider}:{board.token}"
         with lock:
-            done[host_key(board)] += 1
+            done[board.provider] += 1
             if isinstance(error, _DeadlineReached):
                 result.stats["boards_skipped_deadline"] += 1
             elif error is not None:
@@ -217,7 +192,6 @@ def collect_ats_jobs(
             sleep=sleep,
             clock=clock,
             deadline=deadline,
-            min_interval=0.0,
             stats=result.stats,
             stats_lock=lock,
         )
@@ -243,6 +217,5 @@ def collect_ats_jobs(
         for future in [pool.submit(worker, key, queue) for key, queue in workers]:
             future.result()
     result.jobs = sorted(seen.values(), key=lambda job: job.source_fingerprint)
-    result.stats["jobs_kept"] = len(result.jobs)
     result.stats["hosts"] = len(queues)
     return result

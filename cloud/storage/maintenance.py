@@ -15,33 +15,19 @@ CAMPAIGN_LOCK_ID = 790341567
 ARCHIVE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS jobs_archive (
     id bigint PRIMARY KEY,
-    job_id uuid NOT NULL,
-    title text NOT NULL,
-    company_name text,
-    location_text text,
-    country_code character(2),
-    job_category text,
-    created_at timestamp with time zone NOT NULL,
-    first_seen_at timestamp with time zone,
-    last_seen_at timestamp with time zone,
     archived_at timestamp with time zone NOT NULL DEFAULT now(),
     job jsonb NOT NULL,
     sources jsonb NOT NULL DEFAULT '[]'::jsonb
 );
 CREATE INDEX IF NOT EXISTS jobs_archive_archived_at_idx ON jobs_archive (archived_at);
-CREATE INDEX IF NOT EXISTS jobs_archive_job_id_idx ON jobs_archive (job_id);
 """
 
+# Job IDs are never reused and an archived job is deleted in the same statement,
+# so an ID is archived at most once.
 ARCHIVE_SQL = f"""
 WITH moved AS (
-    INSERT INTO jobs_archive (
-        id, job_id, title, company_name, location_text, country_code,
-        job_category, created_at, first_seen_at, last_seen_at,
-        archived_at, job, sources
-    )
-    SELECT j.id, j.job_id, j.title, j.company_name, j.location_text, j.country_code,
-           j.job_category, j.created_at, j.first_seen_at, j.last_seen_at,
-           now(),
+    INSERT INTO jobs_archive (id, job, sources)
+    SELECT j.id,
            to_jsonb(j),
            coalesce(
                (SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM job_sources s
@@ -50,8 +36,6 @@ WITH moved AS (
            )
     FROM jobs j
     WHERE j.created_at < now() - interval '{ARCHIVE_AFTER}'
-    ON CONFLICT (id) DO UPDATE SET
-        job = EXCLUDED.job, sources = EXCLUDED.sources, archived_at = EXCLUDED.archived_at
     RETURNING id
 )
 DELETE FROM jobs WHERE id IN (SELECT id FROM moved)

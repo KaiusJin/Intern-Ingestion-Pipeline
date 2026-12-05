@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote
 
-PROVIDERS = ("greenhouse", "lever", "ashby", "workday")
+# Providers a saved board list may hold: the ones the board shard polls.
+PROVIDERS = ("greenhouse", "lever", "ashby")
 
 _URL_PATTERNS = {
     "greenhouse": re.compile(

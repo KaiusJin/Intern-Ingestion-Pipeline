@@ -8,7 +8,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import Decimal
-from enum import IntEnum, StrEnum
+from enum import StrEnum
 from time import perf_counter
 from typing import Any
 from uuid import UUID, uuid4
@@ -20,21 +20,10 @@ from psycopg_pool import AsyncConnectionPool
 from cloud.location import format_location_display
 from cloud.storage.deduplication import CandidateJob, choose_duplicate
 from ingestion_domain.classification import JobCategory, classify_job
-from ingestion_domain.jobs import (
-    CanonicalJobInput,
-    normalize_canonical_job_description,
-)
+from ingestion_domain.jobs import CanonicalJobInput
 from ingestion_domain.normalization import hourly_salary
 from ingestion_domain.recruiting_term import extract_recruiting_term_regex
 from ingestion_domain.salary import extract_salary_from_description
-
-
-class RunStatus(IntEnum):
-    """``ingestion_runs.status``; ``plan`` counts COMPLETE and PARTIAL as finished sweeps."""
-
-    COMPLETE = 1
-    PARTIAL = 2
-    FAILED = 3
 
 
 class IngestionOutcome(StrEnum):
@@ -75,29 +64,10 @@ class JobIngestionRepository:
         self.timings = timings if timings is not None else DedupeTimings()
         self.enrichment_counts: Counter[str] = Counter()
 
-    async def start_run(self, *, campaign: str, sweep_number: int) -> int:
-        """Record a campaign; ``plan`` counts finished ones to schedule full sweeps."""
-        async with self.pool.connection() as connection:
-            row = await (
-                await connection.execute(
-                    "INSERT INTO ingestion_runs (query) VALUES (%s) RETURNING id",
-                    (Jsonb({"campaign": campaign, "sweep_number": sweep_number}),),
-                )
-            ).fetchone()
-        return row["id"]
-
-    async def finish_run(self, run_id: int, *, status: RunStatus) -> None:
-        async with self.pool.connection() as connection:
-            await connection.execute(
-                "UPDATE ingestion_runs SET status = %s WHERE id = %s",
-                (int(status), run_id),
-            )
-
     async def ingest_batch(
         self,
         *,
         jobs: Iterable[CanonicalJobInput],
-        scraped_at: datetime,
     ) -> Counter[str]:
         """Ingest a bounded batch in one transaction.
 
@@ -136,7 +106,6 @@ class JobIngestionRepository:
                     jobs=[
                         job for job in batch_jobs if occurrences[job.source.source_fingerprint] == 1
                     ],
-                    scraped_at=scraped_at,
                 )
             counts[IngestionOutcome.UNCHANGED.value] += len(skipped_fingerprints)
             pending = [
@@ -145,11 +114,7 @@ class JobIngestionRepository:
                 if job.source.source_fingerprint not in skipped_fingerprints
             ]
             if pending:
-                counts.update(
-                    await self._ingest_changed_batch(
-                        connection, jobs=pending, scraped_at=scraped_at
-                    )
-                )
+                counts.update(await self._ingest_changed_batch(connection, jobs=pending))
         return counts
 
     async def _skip_existing_sources(
@@ -157,41 +122,25 @@ class JobIngestionRepository:
         connection: AsyncConnection,
         *,
         jobs: list[CanonicalJobInput],
-        scraped_at: datetime,
     ) -> set[str]:
-        """Mark already-ingested sources seen and return those needing no JD backfill.
-
-        Only ``last_seen_at`` moves (``updated_at`` does not), so a known posting
-        costs one statement and no row rewrite.
-        """
+        """Fingerprints already stored that bring nothing new: no JD their job lacks."""
 
         if not jobs:
             return set()
-        fingerprints = [bytes.fromhex(job.source.source_fingerprint) for job in jobs]
-        has_descriptions = [bool((job.description or "").strip()) for job in jobs]
         rows = await (
             await connection.execute(
                 """
-                WITH incoming(source_fingerprint, has_description) AS (
-                    SELECT * FROM unnest(%s::bytea[], %s::boolean[])
-                ),
-                skipped AS (
-                    SELECT js.id, js.job_id
-                    FROM job_sources js
-                    JOIN jobs j ON j.id = js.job_id
-                    JOIN incoming ON incoming.source_fingerprint = js.source_fingerprint
-                    WHERE NOT incoming.has_description
-                       OR (j.description IS NOT NULL AND btrim(j.description) <> '')
-                ),
-                seen_jobs AS (
-                    UPDATE jobs j SET last_seen_at = GREATEST(j.last_seen_at, %s)
-                    WHERE j.id IN (SELECT job_id FROM skipped)
-                )
-                UPDATE job_sources js SET last_seen_at = GREATEST(js.last_seen_at, %s)
-                FROM skipped WHERE js.id = skipped.id
-                RETURNING encode(js.source_fingerprint, 'hex') AS source_fingerprint
+                SELECT encode(js.source_fingerprint, 'hex') AS source_fingerprint
+                FROM unnest(%s::bytea[], %s::boolean[]) AS incoming(fingerprint, has_description)
+                JOIN job_sources js ON js.source_fingerprint = incoming.fingerprint
+                JOIN jobs j ON j.id = js.job_id
+                WHERE NOT incoming.has_description
+                   OR (j.description IS NOT NULL AND btrim(j.description) <> '')
                 """,
-                (fingerprints, has_descriptions, scraped_at, scraped_at),
+                (
+                    [bytes.fromhex(job.source.source_fingerprint) for job in jobs],
+                    [bool(job.description) for job in jobs],
+                ),
             )
         ).fetchall()
         return {row["source_fingerprint"] for row in rows}
@@ -201,7 +150,6 @@ class JobIngestionRepository:
         connection: AsyncConnection,
         *,
         jobs: list[CanonicalJobInput],
-        scraped_at: datetime,
     ) -> Counter[str]:
         with self.timings.measure("source_lookup"):
             sources = await (
@@ -255,17 +203,13 @@ class JobIngestionRepository:
         for incoming in jobs:
             fingerprint = incoming.source.source_fingerprint
             source = sources.get(fingerprint)
-            persisted = normalize_canonical_job_description(incoming)
             if source is not None:
                 job_id = source["job_id"]
                 current = records[job_id]
-                needs_jd = not (current["description"] or "").strip() and bool(
-                    (persisted.description or "").strip()
-                )
-                if not needs_jd:
+                if current["description"] or not incoming.description:
                     counts[IngestionOutcome.UNCHANGED.value] += 1
                     continue
-                backfill_missing_description(current, persisted)
+                backfill_missing_description(current, incoming)
                 needs_finalize.add(job_id)
                 outcome = IngestionOutcome.UPDATED
             else:
@@ -274,7 +218,7 @@ class JobIngestionRepository:
                 if match is not None:
                     job_id = match
                     current = records[job_id]
-                    if refresh_canonical_fields(current, persisted, scraped_at):
+                    if refresh_canonical_fields(current, incoming):
                         needs_finalize.add(job_id)
                     outcome = IngestionOutcome.MERGED
                 else:
@@ -282,7 +226,7 @@ class JobIngestionRepository:
                     # before a single bulk INSERT assigns the real database IDs.
                     job_id = -(len(changed_jobs) + 1)
                     current = records[job_id] = {
-                        **job_values(persisted, scraped_at),
+                        **job_values(incoming),
                         "id": job_id,
                         "job_id": uuid4(),
                         "direct_url_hashes": Counter(),
@@ -296,8 +240,6 @@ class JobIngestionRepository:
                     "source": incoming.source.source,
                     "source_job_id": incoming.source.source_job_id,
                     "source_fingerprint": bytes.fromhex(fingerprint),
-                    "first_seen_at": incoming.first_seen_at,
-                    "last_seen_at": scraped_at,
                 }
             if incoming.dedupe.direct_url_hash:
                 current["direct_url_hashes"][incoming.dedupe.direct_url_hash] += 1
@@ -306,7 +248,6 @@ class JobIngestionRepository:
                     "source_url": incoming.source.source_url,
                     "direct_url": incoming.source.direct_url,
                     "direct_url_hash": hex_bytes(incoming.dedupe.direct_url_hash),
-                    "last_seen_at": latest(source["last_seen_at"], scraped_at),
                 }
             )
             changed_jobs.add(job_id)
@@ -382,8 +323,6 @@ JOB_FIELDS = [
     "recruiting_season",
     "recruiting_year",
     "dedupe_block_key",
-    "first_seen_at",
-    "last_seen_at",
     "source_count",
 ]
 SOURCE_FIELDS = [
@@ -394,8 +333,6 @@ SOURCE_FIELDS = [
     "direct_url",
     "direct_url_hash",
     "source_fingerprint",
-    "first_seen_at",
-    "last_seen_at",
 ]
 
 
@@ -403,11 +340,7 @@ def project(row: dict[str, Any], columns: list[str]) -> dict[str, Any]:
     return {name: row[name] for name in columns}
 
 
-def latest(left, right):
-    return max(value for value in (left, right) if value is not None) if left or right else None
-
-
-def job_values(incoming: CanonicalJobInput, scraped_at: datetime) -> dict[str, Any]:
+def job_values(incoming: CanonicalJobInput) -> dict[str, Any]:
     salary = incoming.salary
     return {
         "title": incoming.title,
@@ -433,8 +366,6 @@ def job_values(incoming: CanonicalJobInput, scraped_at: datetime) -> dict[str, A
         "recruiting_season": None,
         "recruiting_year": None,
         "dedupe_block_key": bytes.fromhex(incoming.dedupe.block_key),
-        "first_seen_at": incoming.first_seen_at,
-        "last_seen_at": scraped_at,
         "source_count": 0,
     }
 
@@ -472,11 +403,9 @@ def backfill_missing_description(
         current["work_mode"] = incoming.work_mode.value
 
 
-def refresh_canonical_fields(
-    current: dict[str, Any], incoming: CanonicalJobInput, scraped_at: datetime
-) -> bool:
+def refresh_canonical_fields(current: dict[str, Any], incoming: CanonicalJobInput) -> bool:
     """Apply merge rules in memory; return True when content changed and needs finalization."""
-    values = job_values(incoming, scraped_at)
+    values = job_values(incoming)
     content_changed = False
     if (len(incoming.description or ""), incoming.description or "") > (
         len(current["description"] or ""),
@@ -499,11 +428,13 @@ def refresh_canonical_fields(
     if current["work_mode"] == "unknown" and values["work_mode"] != "unknown":
         current["work_mode"] = values["work_mode"]
         content_changed = True
-    current.update(
-        {
-            "last_seen_at": latest(current["last_seen_at"], scraped_at),
-        }
-    )
+    # Fields the first source lacked: a later source fills them, never overwrites.
+    if current["date_posted"] is None and values["date_posted"] is not None:
+        current["date_posted"] = values["date_posted"]
+        current["published_sort_at"] = values["published_sort_at"]
+    if not current["company_name"] and values["company_name"]:
+        current["company_name"] = values["company_name"]
+        current["company_normalized"] = values["company_normalized"]
     return content_changed
 
 
@@ -523,9 +454,7 @@ def finalize_canonical_job(row: dict[str, Any]) -> tuple[str | None, str | None]
 
     salary_status: str | None = None
     if row["salary_min"] is None and row["salary_max"] is None and row["description"]:
-        extracted = extract_salary_from_description(
-            row["description"], country_code=row["country_code"]
-        )
+        extracted = extract_salary_from_description(row["description"])
         if extracted is not None:
             row.update(
                 {
@@ -628,17 +557,20 @@ async def insert_rows(
 async def update_rows(connection: AsyncConnection, table: str, rows: list[dict]) -> None:
     if not rows:
         return
-    assignments = sql.SQL(", ").join(
+    assignments = [
         sql.SQL("{name} = incoming.{name}").format(name=sql.Identifier(name))
         for name in rows[0]
         if name != "id"
-    )
+    ]
+    if table == "jobs":
+        # The ops report counts jobs updated this run; nothing reads it on sources.
+        assignments.append(sql.SQL("updated_at = now()"))
     await connection.execute(
         sql.SQL(
-            "UPDATE {table} target SET {assignments}, updated_at = now() "
+            "UPDATE {table} target SET {assignments} "
             "FROM jsonb_populate_recordset(NULL::{table}, %s) incoming "
             "WHERE target.id = incoming.id"
-        ).format(table=sql.Identifier(table), assignments=assignments),
+        ).format(table=sql.Identifier(table), assignments=sql.SQL(", ").join(assignments)),
         (row_payload(rows),),
     )
 
