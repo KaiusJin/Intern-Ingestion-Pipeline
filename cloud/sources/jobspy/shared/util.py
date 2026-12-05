@@ -6,8 +6,8 @@ import re
 import numpy as np
 import requests
 import urllib3
-from markdownify import markdownify as md
 
+from cloud.sources.markdown import html_to_markdown
 from cloud.sources.jobspy.shared.model import CompensationInterval, Site
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -60,10 +60,7 @@ def set_logger_level(verbose: int):
 
 
 def markdown_converter(description_html: str):
-    if description_html is None:
-        return None
-    markdown = md(description_html)
-    return markdown.strip()
+    return html_to_markdown(description_html)
 
 def plain_converter(decription_html:str):
     from bs4 import BeautifulSoup

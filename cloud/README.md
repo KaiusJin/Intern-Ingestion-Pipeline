@@ -18,11 +18,11 @@ cloud/
 ├── config/             collection_plans.json
 ├── location/           Location parsing, US/Canada/Remote scope, display (pycountry + GeoNames)
 ├── planning/           Plan expansion
-├── sources/
+├── sources/           markdown.py: the HTML→Markdown converter every source uses
 │   ├── jobspy/         Indeed + LinkedIn (derived from JobSpy, MIT) and stage.py
 │   └── job_boards/     Greenhouse / Lever / Ashby, SimplifyJobs, Stapply, and stage.py
 ├── pipeline/           Persist + dedupe, then salary and recruiting-term enrichment
-├── storage/            PostgreSQL repositories, dedupe, lock and retention cleanup
+├── storage/            PostgreSQL repositories, dedupe, lock, retention cleanup, one-off JD reformat
 ├── publish/            Versioned R2 feed
 ├── ops/                Run report, DB stats, source monitor, dashboard
 └── tests/              Mirrors the stage directories
@@ -58,7 +58,7 @@ workday (CSC package fetch) ─────────────────�
 | Job | Command | Database / secrets |
 |---|---|---|
 | `plan` | `python -m cloud.parallel plan work/plan` | Read-only `DATABASE_URL` for the LinkedIn and Greenhouse IDs already stored with a JD |
-| `discover` | `python -m cloud.parallel discover work/discover` | None. Registry + SimplifyJobs + Stapply → `boards.json`, `stapply.jsonl.gz`, `simplify.json` |
+| `discover` | `python -m cloud.parallel discover work/discover` | None. SimplifyJobs + Stapply → `boards.json`, `stapply.jsonl.gz`, `simplify.json` |
 | `indeed` | `collect indeed --plan … --out out` | None |
 | `linkedin` × term × country | `collect linkedin <country>-<term-slug> --plan … --out out` | None. One search term in one country (e.g. `us-software-engineer-intern`), up to `max_results_by_source.linkedin` (60) cards in pages of 10. Only an empty page ends the query; a failed page is retried at the same offset, and every page logs requested/returned/new counts. Cards whose ID is already stored with a JD are **discarded** (by ID only; content changes are ignored). Then JDs for the remaining cards |
 | `linkedin-details` | `collect linkedin-details --plan … --inputs … --out out` | None. After all LinkedIn shards: retries the JD of every LinkedIn job a shard returned without one. Same waits; budget `linkedin_details_budget_seconds`. If this step is missing, the jobs are still published (soft failure) |

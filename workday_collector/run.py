@@ -40,6 +40,7 @@ from typing import Any
 
 import requests
 
+from cloud.sources.markdown import html_to_markdown
 from ingestion_domain.normalized_job import NormalizedJob
 from workday_collector import DEFAULT_BOARDS_PATH
 from workday_collector.archive import JsonlArchive
@@ -70,7 +71,6 @@ from workday_collector.ops import (
     network_identity,
     resolve_ips,
 )
-from workday_collector.providers import html_to_markdown
 from workday_collector.seen import SeenStore, load_catalog, save_catalog
 from workday_collector.simplify import SimplifyListing, fetch_simplify, gap_fill_jobs
 from workday_collector.stapply import StapplyUnavailableError, collect_stapply_jobs

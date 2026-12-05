@@ -7,8 +7,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
-from markdownify import markdownify
-
 from cloud.location import (
     Location,
     country_from_field,
@@ -19,6 +17,7 @@ from cloud.location import (
     resolve_location,
 )
 from cloud.sources.job_boards.relevance import INTERN_TITLE, is_cs_internship
+from cloud.sources.markdown import html_to_markdown
 from cloud.sources.work_mode import source_work_mode
 from ingestion_domain.normalized_job import (
     NormalizedJob,
@@ -70,10 +69,6 @@ class BoardResult:
     # (job_id, job or None) for every posting resolved; applied to the seen store only
     # when the board's result is accepted, so a board cut short ships and marks nothing.
     resolved: list[tuple[str, NormalizedJob | None]] = field(default_factory=list)
-
-
-def html_to_markdown(value: str | None) -> str | None:
-    return markdownify(value).strip() or None if value else None
 
 
 def _iso_date(value: Any) -> date | None:

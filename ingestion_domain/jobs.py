@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from ingestion_domain.location import Location
 from ingestion_domain.normalization import (
+    description_hash,
     ensure_utc,
     hash_text,
     hourly_salary,
@@ -81,10 +82,10 @@ def canonical_job_from_normalized(
     company_key = normalize_company(job.company_name)
     location = job.location
     work_mode = derive_work_mode(job)
-    # The stored JD and its hash use the same normalized text, so an incoming
-    # posting compares hash to hash with the rows already in the database.
+    # The hash covers the JD's words only, so a formatting difference between
+    # sources or converter versions does not hide an identical posting.
     description = normalize_job_description(job.description)
-    description_hash = hash_text(description) if description else None
+    content_hash = description_hash(description) if description else None
     canonical_direct_url = canonicalize_url(job.direct_url) if job.direct_url else None
     direct_url_hash = hash_text(canonical_direct_url) if canonical_direct_url else None
     date_sort = (
@@ -110,7 +111,7 @@ def canonical_job_from_normalized(
             title_key=title_key,
             location_key=location_key,
             block_key=block_key,
-            description_hash=description_hash,
+            description_hash=content_hash,
             direct_url_hash=direct_url_hash,
         ),
         source=IngestionSource(

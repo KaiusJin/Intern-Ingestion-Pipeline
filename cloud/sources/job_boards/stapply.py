@@ -27,11 +27,11 @@ from cloud.sources.job_boards.boards import (
 )
 from cloud.sources.job_boards.providers import (
     _date,
-    html_to_markdown,
     scoped_location,
     with_country,
 )
 from cloud.sources.job_boards.relevance import is_cs_internship
+from cloud.sources.markdown import html_to_markdown
 from cloud.sources.work_mode import source_work_mode
 from ingestion_domain.normalized_job import (
     NormalizedJob,

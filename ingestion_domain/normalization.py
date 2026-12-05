@@ -35,19 +35,48 @@ def normalize_text(value: str | None) -> str:
     return " ".join(text.split())
 
 
+_LIST_ITEM = re.compile(r"(?:[-*+]|\d{1,3}[.)])\s")
+_MAX_LIST_INDENT = 8
+_LINK_TARGET = re.compile(r"\]\([^)\s]*\)")
+
+
 def normalize_job_description(value: str | None) -> str | None:
-    """Collapse blank lines to one newline while preserving JD line structure."""
+    """Trim spaces and keep the Markdown structure of a JD.
+
+    A run of blank lines becomes one blank line, so paragraphs, headings and
+    lists stay apart; consecutive list items stay together (a tight list).
+    Nested list items keep their indentation; other lines lose leading spaces.
+    """
 
     if not value:
         return None
-    normalized = unicodedata.normalize("NFKC", value)
-    normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
-    lines = (
-        re.sub(r"[^\S\n]+", " ", line, flags=re.UNICODE).strip()
-        for line in normalized.split("\n")
-    )
-    normalized = "\n".join(line for line in lines if line)
-    return normalized or None
+    text = unicodedata.normalize("NFKC", value).replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    gap = False
+    for raw in text.replace("\t", "    ").split("\n"):
+        body = re.sub(r"[^\S\n]+", " ", raw).strip()
+        if not body:
+            gap = bool(out)
+            continue
+        is_item = bool(_LIST_ITEM.match(body))
+        if gap and not (is_item and _LIST_ITEM.match(out[-1].lstrip())):
+            out.append("")
+        indent = min(len(raw) - len(raw.lstrip()), _MAX_LIST_INDENT) if is_item else 0
+        out.append(" " * indent + body)
+        gap = False
+    return "\n".join(out) or None
+
+
+def description_hash(description: str) -> str:
+    """Hash of a JD's words only.
+
+    Markdown markers, escapes, link targets, case and spacing are ignored, so the
+    same posting formatted differently (by another source or a converter change)
+    keeps one hash and the exact-JD merge rule still matches it.
+    """
+
+    text = _LINK_TARGET.sub("]", unicodedata.normalize("NFKC", description)).casefold()
+    return hash_text(" ".join(re.findall(r"[^\W_]+", text)))
 
 
 def normalize_company(value: str | None) -> str:

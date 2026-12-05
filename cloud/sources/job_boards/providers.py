@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import html
-import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Protocol
@@ -18,6 +17,7 @@ from cloud.location import (
 )
 from cloud.sources.job_boards.boards import Board
 from cloud.sources.job_boards.relevance import is_cs_internship
+from cloud.sources.markdown import html_to_markdown
 from cloud.sources.work_mode import source_work_mode
 from ingestion_domain.normalized_job import (
     NormalizedJob,
@@ -42,17 +42,6 @@ class BoardResult:
     jobs: list[NormalizedJob]
     listed: int  # postings on the board before filtering
     exists: bool = True
-
-
-def html_to_markdown(value: str | None) -> str | None:
-    if not value:
-        return None
-    try:
-        from markdownify import markdownify
-    except ImportError:  # pragma: no cover - markdownify ships with the collector deps
-        text = re.sub(r"<[^>]+>", " ", value)
-        return re.sub(r"[ \t]+", " ", html.unescape(text)).strip() or None
-    return markdownify(value).strip() or None
 
 
 def _date(value: Any) -> date | None:

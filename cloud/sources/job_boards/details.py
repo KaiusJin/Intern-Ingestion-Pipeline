@@ -28,7 +28,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from cloud.sources.job_boards.boards import greenhouse_embed_candidates
-from cloud.sources.job_boards.providers import html_to_markdown
+from cloud.sources.markdown import html_to_markdown
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "

@@ -42,6 +42,33 @@ JobSpy returns a pandas DataFrame. A no-result response can have zero rows and z
 
 `NormalizedJob` holds the source fingerprint, source job id, source/direct URLs, title, company, location, posted date, description, salary, the source's own work mode, and `via` (the dataset a board job came through: `simplify`, `stapply`, or none).
 
+## Description format
+
+Every source turns its HTML JD into Markdown with `cloud/sources/markdown.py`
+(`html_to_markdown`); `workday_collector` and the Indeed/LinkedIn scrapers use
+it too. The stored JD keeps:
+- `#`, `##`, `###` headings (`h4`-`h6` become a bold line; a "heading" over 120
+  characters, such as an EEO notice wrapped in `<h3>`, stays a paragraph);
+- bold, italics, links, tables, numbered lists and `-` bullets, with nested
+  items indented;
+- no backslash escapes, so `systems_v2` and `5*3` read as written.
+
+Images, scripts and styles are dropped. `normalize_job_description` then trims
+spaces and turns every run of blank lines into one blank line; consecutive list
+items stay together. Sources that only give plain text (most Stapply platforms)
+are stored as given.
+
+`description_hash` covers the JD's words only: Markdown markers, escapes, link
+targets, case and spacing are ignored. The same posting formatted differently
+by two sources, or by an older converter, keeps one hash, so the exact-JD merge
+rule still matches it.
+
+`python -m cloud.storage.reformat_descriptions [--dry-run]` rewrites JDs stored
+by the old converter (underlined headings, `*`/`+` bullets, escapes, no blank
+lines) into this format and recomputes their hash. Run it once, with no
+campaign running; it takes the campaign lock. Paragraph breaks the old
+converter deleted cannot be recovered.
+
 ## Logged source failures
 
 Some JobSpy scrapers log an HTTP or parsing error and return an empty DataFrame instead of raising. `scrape_checked()` attaches a temporary handler to JobSpy loggers:
